@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import math
 from typing import Any, Optional
 
@@ -11,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from . import paper as paper_mod
 from . import providers as prov
-from .config import (APP_NAME, BENCHMARK_CODE, BENCHMARK_NAME, RULE_VERSION, VERSION,
+from .config import (APP_NAME, BENCHMARK_CODE, BENCHMARK_NAME, ROOT_DIR, RULE_VERSION, VERSION,
                      clear_llm_api_key, get_llm_config, llm_public_config, save_llm_config)
 from .db import db_conn, now_str
 from .decision import generate_decision_card, get_latest_card, load_indicator_frame
@@ -144,6 +145,24 @@ def put_llm_settings(body: LlmSettingsIn):
     else:
         save_llm_config(api_key=(body.api_key or None), base_url=(body.base_url or None), model=(body.model or None))
     return llm_public_config()
+
+
+@router.post("/setup/demo")
+def setup_demo():
+    """空库/新机器一键载入演示数据（虚构行情，仅用于体验界面与模拟交易）。"""
+    path = ROOT_DIR / "scripts" / "seed_demo.py"
+    if not path.exists():
+        raise HTTPException(status_code=500, detail="找不到 scripts/seed_demo.py")
+    try:
+        spec = importlib.util.spec_from_file_location("astock_seed_demo", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.seed(force=False, reset_paper=True)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"生成演示数据失败：{exc}")
+    with db_conn() as conn:
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM watchlist").fetchone()["c"]
+    return {"ok": True, "message": "演示数据已载入（5 只虚构股票 + 演示模拟账户），可点击「刷新列表」查看。", "watchlist_count": cnt}
 
 
 # ---------------------------------------------------------------------------

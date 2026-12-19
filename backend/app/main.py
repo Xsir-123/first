@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
@@ -32,6 +32,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def no_cache_app_shell(request: Request, call_next):
+    """前端入口/脚本/样式不缓存，避免更新后浏览器继续用旧 app.js。"""
+    response = await call_next(request)
+    path = request.url.path
+    if not path.startswith("/api") and not path.startswith("/vendor/"):
+        if path == "/" or path.endswith((".html", ".js", ".css")):
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
+
 
 from .api import router  # noqa: E402
 

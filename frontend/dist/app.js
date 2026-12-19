@@ -32,6 +32,7 @@ const api = {
   logs: (limit = 30) => request('/api/jobs/logs?limit=' + limit),
   getLlmSettings: () => request('/api/settings/llm'),
   saveLlmSettings: (payload) => request('/api/settings/llm', { method: 'PUT', body: JSON.stringify(payload) }),
+  seedDemo: () => request('/api/setup/demo', { method: 'POST', body: JSON.stringify({}) }),
   paperAccounts: () => request('/api/paper/accounts'),
   createPaper: (name, initial_cash) => request('/api/paper/accounts', { method: 'POST', body: JSON.stringify({ name, initial_cash }) }),
   paperDetail: (id) => request('/api/paper/accounts/' + id),
@@ -61,15 +62,43 @@ const Watchlist = {
         error.value = '';
       } catch (e) { error.value = e.message; } finally { loading.value = false; }
     }
+    async function refreshList() {
+      busy.value = 'refresh'; error.value = '';
+      try { await load(); emit('updated'); message.value = '列表已刷新。'; } catch (e) { error.value = e.message; } finally { busy.value = ''; }
+    }
+    async function seedDemo() {
+      if (!window.confirm('将写入 5 只演示股票（虚构行情，名称带「演示·」），并把默认模拟账户的演示交易重置。继续？')) return;
+      busy.value = 'seed'; error.value = ''; message.value = '正在载入演示数据（首次需要几秒）…';
+      try {
+        const r = await api.seedDemo();
+        message.value = r.message || '演示数据已载入';
+        await load(); emit('updated');
+      } catch (e) { error.value = e.message; message.value = ''; } finally { busy.value = ''; }
+    }
     async function add() {
       const code = newCode.value.trim();
       if (!code) return;
       busy.value = 'add'; error.value = ''; message.value = '';
       try {
         const r = await api.addWatch(code, newNote.value.trim());
-        message.value = r.code + ' ' + r.name + ' 已加入自选。点击「立即更新」拉取行情并生成决策卡。';
         newCode.value = ''; newNote.value = '';
         await load(); emit('updated');
+        message.value = r.code + ' ' + r.name + ' 已加入自选，正在拉取行情并生成首张决策卡（首次可能需要几十秒）…';
+        try {
+          const c = await api.analyze(r.code, { use_llm: true, refresh: true });
+          if (c.llm_status === 'ok') {
+            message.value = r.code + ' ' + r.name + '：规则「' + c.direction + '」+ LLM「' + c.llm_action + '」→ 最终建议「' + c.final_action + '」。';
+          } else if (c.llm_status === 'not_configured') {
+            message.value = r.code + ' ' + r.name + '：已生成决策卡（未配置 LLM，仅规则结论「' + c.final_action + '」）。';
+          } else if (c.llm_status === 'error') {
+            message.value = r.code + ' ' + r.name + '：已生成规则结论「' + c.final_action + '」（LLM 调用失败，已回退规则）。';
+          } else {
+            message.value = r.code + ' ' + r.name + '：决策卡已生成，建议「' + c.final_action + '」。';
+          }
+          await load(); emit('updated');
+        } catch (e2) {
+          error.value = '已加入自选，但拉取行情/分析失败：' + e2.message + '（可稍后点「立即更新」重试）';
+        }
       } catch (e) { error.value = e.message; } finally { busy.value = ''; }
     }
     async function remove(code) {
@@ -105,7 +134,7 @@ const Watchlist = {
       return it.llm_status || '—';
     }
     onMounted(load);
-    return { items, loading, error, message, busy, newCode, newNote, add, remove, runJobs, actionClass, dirClass, pctClass, fmt, fmtPct, llmText, emit };
+    return { items, loading, error, message, busy, newCode, newNote, add, remove, runJobs, refreshList, seedDemo, actionClass, dirClass, pctClass, fmt, fmtPct, llmText, emit };
   },
   template: `
   <div class="page-head">
@@ -114,7 +143,8 @@ const Watchlist = {
       <p class="sub">自选股盘后决策卡：规则打分 + LLM 综合分析（配置 Key 后生效）→ 最终建议（买入 / 增持 / 持有 / 观望 / 减持 / 卖出）。</p>
     </div>
     <div class="form-row">
-      <button class="btn btn-primary" :disabled="busy === 'jobs'" @click="runJobs">
+      <button class="btn" :disabled="busy === 'refresh'" @click="refreshList"><span v-if="busy === 'refresh'" class="spinner"></span>{{ busy === 'refresh' ? '刷新中…' : '刷新列表' }}</button>
+      <button class="btn btn-primary" :disabled="busy === 'jobs' || busy === 'add' || busy === 'seed'" @click="runJobs">
         <span v-if="busy === 'jobs'" class="spinner"></span>{{ busy === 'jobs' ? '正在更新…' : '立即更新（拉行情 + 分析）' }}
       </button>
     </div>
@@ -128,7 +158,7 @@ const Watchlist = {
     <div class="form-row" style="margin-bottom: 12px">
       <input v-model="newCode" type="text" placeholder="股票代码，如 600519" style="width: 180px" @keyup.enter="add" />
       <input v-model="newNote" type="text" placeholder="备注（可选）" style="flex: 1; min-width: 140px" @keyup.enter="add" />
-      <button class="btn" :disabled="busy === 'add'" @click="add">加入自选</button>
+      <button class="btn" :disabled="busy === 'add'" @click="add"><span v-if="busy === 'add'" class="spinner"></span>{{ busy === 'add' ? '正在拉行情/分析…' : '加入自选' }}</button>
     </div>
     <div class="table-wrap">
       <table>
@@ -155,7 +185,11 @@ const Watchlist = {
       </table>
     </div>
     <div v-if="!loading && items.length === 0" class="empty">
-      还没有自选股。输入代码加入，例如 600519、000001、300750。若暂无网络，可先运行 <code>python scripts/seed_demo.py</code> 用演示数据预览界面。
+      <div>还没有自选股。输入代码加入，例如 600519、000001、300001、300750；加入后会自动拉取行情并生成首张决策卡。</div>
+      <div style="margin-top: 12px; justify-content: center" class="form-row">
+        <button class="btn btn-primary" :disabled="busy === 'seed'" @click="seedDemo"><span v-if="busy === 'seed'" class="spinner"></span>{{ busy === 'seed' ? '正在载入…' : '载入演示数据（虚构行情）' }}</button>
+      </div>
+      <div class="hint" style="margin-top: 10px">演示数据用于离线预览界面与模拟交易；真实行情请加入真实代码（如 600519、000001、300750）。也可在终端运行 <code>python scripts/backfill.py --codes 600519,000001,300750</code>。</div>
     </div>
     <div v-if="loading" class="empty">加载中…</div>
   </div>`
@@ -230,8 +264,11 @@ const StockDetail = {
     }
 
     async function analyze(useLlm) {
+      if (!useLlm && data.value && data.value.card && data.value.card.llm_status === 'ok') {
+        if (!window.confirm('「仅规则分析」会重新生成决策卡并覆盖当前的 LLM 分析结果，确定继续？')) return;
+      }
       busy.value = useLlm ? 'llm' : 'rule';
-      error.value = ''; message.value = useLlm ? '正在刷新行情并调用 LLM 做综合分析（可能需要 10–30 秒）…' : '正在刷新行情并重新计算规则决策卡…';
+      error.value = ''; message.value = useLlm ? '正在刷新行情并调用 LLM 做综合分析（可能需要 10~30 秒）…' : '正在刷新行情并重新计算规则决策卡…';
       try {
         const c = await api.analyze(props.code, { use_llm: useLlm, refresh: true });
         if (useLlm && c.llm_status === 'not_configured') {
@@ -285,7 +322,7 @@ const StockDetail = {
     </div>
     <div class="form-row">
       <button class="btn btn-primary" :disabled="!!busy" @click="analyze(true)"><span v-if="busy === 'llm'" class="spinner"></span>{{ busy === 'llm' ? 'LLM 分析中…' : '重新分析（含 LLM）' }}</button>
-      <button class="btn" :disabled="!!busy" @click="analyze(false)"><span v-if="busy === 'rule'" class="spinner"></span>{{ busy === 'rule' ? '计算中…' : '仅规则分析' }}</button>
+      <button class="btn" :disabled="!!busy" @click="analyze(false)"><span v-if="busy === 'rule'" class="spinner"></span>{{ busy === 'rule' ? '计算中…' : '仅规则分析（不调 LLM）' }}</button>
     </div>
   </div>
 
@@ -405,7 +442,9 @@ const Paper = {
     const message = ref('');
     const busy = ref('');
     const equityEl = ref(null);
+    const lastUpdated = ref('');
     let chart = null;
+    let pollTimer = null;
 
     const createForm = ref({ name: '', initial_cash: 100000 });
     const orderForm = ref({ code: '', side: 'BUY', qty: 100, trade_date: '', note: '' });
@@ -449,11 +488,30 @@ const Paper = {
       loading.value = true;
       try {
         detail.value = await api.paperDetail(activeId.value);
+        lastUpdated.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         error.value = '';
         await nextTick(); renderChart();
       } catch (e) { error.value = e.message; } finally { loading.value = false; }
     }
-    function selectAccount() { loadDetail(); }
+    function selectAccount() { detail.value = null; loadDetail(); }
+    async function refreshAccount() {
+      if (!activeId.value) return;
+      busy.value = 'refresh'; error.value = '';
+      try { await loadAccounts(); message.value = '已刷新账户数据（' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '）'; }
+      catch (e) { error.value = e.message; } finally { busy.value = ''; }
+    }
+    async function silentRefresh() {
+      if (busy.value || loading.value || !activeId.value) return;
+      try {
+        const accs = (await api.paperAccounts()).items;
+        if (!accs.find(a => a.id === activeId.value)) return;
+        accounts.value = accs;
+        detail.value = await api.paperDetail(activeId.value);
+        lastUpdated.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        await nextTick(); renderChart();
+      } catch (e) { /* 静默轮询失败不打扰用户 */ }
+    }
+    function onVisibilityChange() { if (document.visibilityState === 'visible') silentRefresh(); }
     async function createAccount() {
       const name = (createForm.value.name || '').trim();
       if (!name) { error.value = '请输入账户名称'; return; }
@@ -505,9 +563,21 @@ const Paper = {
     function fmtPct(v) { return v === null || v === undefined ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(2) + '%'; }
     function pnlClass(v) { return v > 0 ? 'up' : (v < 0 ? 'down' : 'muted'); }
 
-    onMounted(async () => { window.addEventListener('resize', resizeChart); await loadAccounts(false); });
-    onBeforeUnmount(() => { window.removeEventListener('resize', resizeChart); if (chart) { chart.dispose(); chart = null; } });
-    return { accounts, activeId, detail, loading, error, message, busy, equityEl, createForm, orderForm, signalCode, ratio, selectAccount, createAccount, deleteAccount, placeOrder, applySignal, fmt, fmtPct, pnlClass };
+    onMounted(async () => {
+      window.addEventListener('resize', resizeChart);
+      window.addEventListener('focus', silentRefresh);
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      await loadAccounts(false);
+      pollTimer = setInterval(() => { if (document.visibilityState === 'visible') silentRefresh(); }, 15000);
+    });
+    onBeforeUnmount(() => {
+      window.removeEventListener('resize', resizeChart);
+      window.removeEventListener('focus', silentRefresh);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (chart) { chart.dispose(); chart = null; }
+    });
+    return { accounts, activeId, detail, loading, error, message, busy, equityEl, lastUpdated, createForm, orderForm, signalCode, ratio, selectAccount, refreshAccount, createAccount, deleteAccount, placeOrder, applySignal, fmt, fmtPct, pnlClass };
   },
   template: `
   <div class="page-head">
@@ -519,7 +589,8 @@ const Paper = {
       <select v-model="activeId" @change="selectAccount">
         <option v-for="a in accounts" :key="a.id" :value="a.id">{{ a.name }}（{{ fmt(a.total_asset) }} 元）</option>
       </select>
-      <button class="btn btn-sm btn-danger" @click="deleteAccount">删除账户</button>
+      <button class="btn" :disabled="!!busy" @click="refreshAccount"><span v-if="busy === 'refresh'" class="spinner"></span>{{ busy === 'refresh' ? '刷新中…' : '刷新' }}</button>
+      <button class="btn btn-sm btn-danger" :disabled="!!busy" @click="deleteAccount">删除账户</button>
     </div>
   </div>
 
@@ -538,7 +609,7 @@ const Paper = {
 
   <template v-else-if="detail">
     <div class="card">
-      <div class="card-title">账户概览 <span class="hint">{{ detail.account.name }} · 初始资金 {{ fmt(detail.account.initial_cash) }} 元 · 创建于 {{ detail.account.created_at }}</span></div>
+      <div class="card-title">账户概览 <span class="hint">{{ detail.account.name }} · 初始资金 {{ fmt(detail.account.initial_cash) }} 元 · 创建于 {{ detail.account.created_at }} <span v-if="lastUpdated">· 最近刷新 {{ lastUpdated }}（每 15 秒自动刷新）</span></span></div>
       <div class="metrics">
         <div class="metric"><div class="l">总资产</div><div class="v mono">{{ fmt(detail.account.total_asset) }}</div></div>
         <div class="metric"><div class="l">可用资金</div><div class="v mono">{{ fmt(detail.account.cash) }}</div></div>
