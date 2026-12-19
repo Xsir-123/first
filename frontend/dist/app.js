@@ -28,6 +28,8 @@ const api = {
   removeWatch: (code) => request('/api/watchlist/' + encodeURIComponent(code), { method: 'DELETE' }),
   detail: (code) => request('/api/stocks/' + encodeURIComponent(code) + '/detail'),
   analyze: (code, body) => request('/api/stocks/' + encodeURIComponent(code) + '/analyze', { method: 'POST', body: JSON.stringify(body) }),
+  knowledge: (code) => request('/api/stocks/' + encodeURIComponent(code) + '/knowledge'),
+  syncKnowledge: (code) => request('/api/stocks/' + encodeURIComponent(code) + '/knowledge/sync', { method: 'POST', body: JSON.stringify({}) }),
   runJobs: (use_llm = true) => request('/api/jobs/run', { method: 'POST', body: JSON.stringify({ use_llm }) }),
   logs: (limit = 30) => request('/api/jobs/logs?limit=' + limit),
   getLlmSettings: () => request('/api/settings/llm'),
@@ -209,6 +211,18 @@ const StockDetail = {
     const busy = ref('');
     const chartEl = ref(null);
     let chart = null;
+    const knowledge = ref(null);
+    const kTab = ref('profile');
+    const kTabs = [
+      { key: 'profile', label: '公司概况' },
+      { key: 'financials', label: '财务摘要' },
+      { key: 'moneyflow', label: '资金流' },
+      { key: 'announcements', label: '公告' },
+      { key: 'news', label: '新闻' }
+    ];
+    const kLoading = ref(false);
+    const kBusy = ref(false);
+    const kError = ref('');
 
     function resizeChart() { if (chart) chart.resize(); }
 
@@ -263,6 +277,31 @@ const StockDetail = {
       } catch (e) { error.value = e.message; } finally { loading.value = false; }
     }
 
+    async function loadKnowledge(showSpinner = true) {
+      if (showSpinner) kLoading.value = true;
+      try {
+        knowledge.value = await api.knowledge(props.code);
+        kError.value = '';
+      } catch (e) { kError.value = e.message; } finally { kLoading.value = false; }
+    }
+
+    async function syncKnowledge() {
+      kBusy.value = true; kError.value = ''; message.value = '正在同步知识库（公司资料/财务/公告/新闻/资金流，约 10~30 秒，个别数据源失败会自动跳过）…';
+      try {
+        const r = await api.syncKnowledge(props.code);
+        if (r.knowledge) knowledge.value = r.knowledge;
+        const res = r.result || {};
+        if (res.skipped) {
+          message.value = res.message || '演示数据不联网同步知识库。';
+        } else {
+          let m = '知识库已更新：财务 ' + (res.financial || 0) + ' 期、公告 ' + (res.announcements || 0) + ' 条、新闻 ' + (res.news || 0) + ' 条、资金流 ' + (res.moneyflow || 0) + ' 天';
+          if (res.errors && res.errors.length) m += '（部分未取到：' + res.errors.slice(0, 2).join('；').slice(0, 160) + '）';
+          message.value = m;
+        }
+        emit('updated');
+      } catch (e) { error.value = e.message; message.value = ''; } finally { kBusy.value = false; }
+    }
+
     async function analyze(useLlm) {
       if (!useLlm && data.value && data.value.card && data.value.card.llm_status === 'ok') {
         if (!window.confirm('「仅规则分析」会重新生成决策卡并覆盖当前的 LLM 分析结果，确定继续？')) return;
@@ -280,7 +319,7 @@ const StockDetail = {
         } else {
           message.value = '分析完成：' + c.direction + ' ' + c.total_score + ' 分 → 建议「' + c.final_action + '」（仅规则）';
         }
-        await load(false); emit('updated');
+        await load(false); await loadKnowledge(false); emit('updated');
       } catch (e) { error.value = e.message; message.value = ''; } finally { busy.value = ''; }
     }
 
@@ -295,6 +334,14 @@ const StockDetail = {
       if (Math.abs(v) >= 1e4) return (v / 1e4).toFixed(2) + ' 万';
       return String(v);
     }
+    function fmtYi(v) { return v === null || v === undefined ? '—' : (Number(v) / 1e8).toFixed(2); }
+    function fmtMoney(v) {
+      if (v === null || v === undefined) return '—';
+      const n = Number(v); const sign = n > 0 ? '+' : '';
+      if (Math.abs(n) >= 1e8) return sign + (n / 1e8).toFixed(2) + ' 亿';
+      if (Math.abs(n) >= 1e4) return sign + (n / 1e4).toFixed(0) + ' 万';
+      return sign + n.toFixed(0);
+    }
     function llmSummary(card) {
       if (!card) return '';
       if (card.llm_status === 'not_configured') return '未配置 LLM：当前仅显示规则结论。到「系统 / 日志」页填入 API Key 后，重新点击「重新分析（含 LLM）」即可获得综合分析。';
@@ -303,9 +350,9 @@ const StockDetail = {
       return '本次仅使用规则分析（未调用 LLM）。';
     }
 
-    onMounted(() => { window.addEventListener('resize', resizeChart); load(); });
+    onMounted(() => { window.addEventListener('resize', resizeChart); load(); loadKnowledge(); });
     onBeforeUnmount(() => { window.removeEventListener('resize', resizeChart); if (chart) { chart.dispose(); chart = null; } });
-    return { data, loading, error, message, busy, chartEl, load, analyze, actionClass, scoreClass, pctClass, fmt, fmtPct, fmtAmount, llmSummary, emit };
+    return { data, loading, error, message, busy, chartEl, knowledge, kTab, kTabs, kLoading, kBusy, kError, load, loadKnowledge, syncKnowledge, analyze, actionClass, scoreClass, pctClass, fmt, fmtPct, fmtAmount, fmtYi, fmtMoney, llmSummary, emit };
   },
   template: `
   <div class="page-head">
@@ -425,6 +472,114 @@ const StockDetail = {
           <div v-if="data.quote" class="kv"><span class="k">当日行情</span><span>开 {{ fmt(data.quote.open) }} 高 {{ fmt(data.quote.high) }} 低 {{ fmt(data.quote.low) }} 收 {{ fmt(data.quote.close) }} · 换手 {{ fmt(data.quote.turnover_rate) }}% · 成交额 {{ fmtAmount(data.quote.amount) }}</span></div>
         </div>
       </div>
+    </div>
+
+    <div class="card" style="margin-top: 14px">
+      <div class="card-title">股票知识库
+        <span class="hint">本地 SQLite：公司资料 / 财务 / 公告 / 新闻 / 资金流 · 自动作为规则与 LLM 分析的参考资料</span>
+        <span style="margin-left: auto">
+          <button class="btn btn-sm" :disabled="kBusy || !!busy" @click="syncKnowledge"><span v-if="kBusy" class="spinner"></span>{{ kBusy ? '同步中…' : '更新知识库' }}</button>
+        </span>
+      </div>
+      <div v-if="kError" class="banner error">{{ kError }}</div>
+      <div v-if="knowledge && knowledge.is_demo" class="hint" style="margin-bottom: 6px">这是演示股票（虚构行情），不联网拉取真实公告/财务/新闻/资金流。</div>
+      <div class="kn-tabs">
+        <button v-for="t in kTabs" :key="t.key" class="btn btn-sm" :class="{ 'btn-primary': kTab === t.key }" @click="kTab = t.key">{{ t.label }}</button>
+      </div>
+      <div v-if="kLoading && !knowledge" class="hint">加载知识库…</div>
+      <template v-else-if="knowledge">
+        <div v-if="kTab === 'profile'">
+          <template v-if="knowledge.profile">
+            <div class="kv"><span class="k">公司全称</span><span>{{ knowledge.profile.full_name || knowledge.profile.name || '—' }}</span></div>
+            <div class="kv"><span class="k">所属行业</span><span>{{ knowledge.profile.industry || '—' }}</span></div>
+            <div class="kv"><span class="k">上市日期</span><span>{{ knowledge.profile.listing_date || '—' }}</span></div>
+            <div class="kv"><span class="k">官方网站</span><span>{{ knowledge.profile.website || '—' }}</span></div>
+            <div class="kv"><span class="k">主营业务</span><span>{{ knowledge.profile.main_business || '—' }}</span></div>
+            <div class="kv"><span class="k">经营范围</span><span>{{ knowledge.profile.business_scope || '—' }}</span></div>
+            <div v-if="knowledge.profile.intro" style="margin-top: 8px">
+              <div class="hint" style="margin-bottom: 4px">机构简介</div>
+              <div class="kn-text">{{ knowledge.profile.intro }}</div>
+            </div>
+          </template>
+          <div v-else class="empty">暂无公司资料。点右上角「更新知识库」从公开数据源拉取（约 10~30 秒）。</div>
+        </div>
+
+        <div v-else-if="kTab === 'financials'">
+          <div v-if="knowledge.financials && knowledge.financials.length" class="table-wrap">
+            <table>
+              <thead><tr><th>报告期</th><th>营业总收入(亿)</th><th>营收同比</th><th>归母净利润(亿)</th><th>净利同比</th><th>ROE</th><th>毛利率</th><th>资产负债率</th><th>经营现金流(亿)</th><th>基本EPS</th></tr></thead>
+              <tbody>
+                <tr v-for="f in knowledge.financials" :key="f.report_date">
+                  <td class="mono">{{ f.report_date }}</td>
+                  <td class="mono">{{ fmtYi(f.revenue) }}</td>
+                  <td class="mono" :class="pctClass(f.revenue_yoy)">{{ fmtPct(f.revenue_yoy) }}</td>
+                  <td class="mono">{{ fmtYi(f.net_profit) }}</td>
+                  <td class="mono" :class="pctClass(f.net_profit_yoy)">{{ fmtPct(f.net_profit_yoy) }}</td>
+                  <td class="mono">{{ fmt(f.roe) }}%</td>
+                  <td class="mono">{{ fmt(f.gross_margin) }}%</td>
+                  <td class="mono">{{ fmt(f.debt_ratio) }}%</td>
+                  <td class="mono">{{ fmtYi(f.ocf) }}</td>
+                  <td class="mono">{{ fmt(f.eps) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="hint" style="margin-top: 6px">数据来源：财务摘要（新浪/akshare）；按报告期口径（一季报/中报/三季报为年初至报告期末累计），未含公告日期，仅供分析参考。</div>
+          </div>
+          <div v-else class="empty">暂无财务数据，点「更新知识库」拉取。</div>
+        </div>
+
+        <div v-else-if="kTab === 'moneyflow'">
+          <template v-if="knowledge.money_flow && knowledge.money_flow.recent && knowledge.money_flow.recent.length">
+            <div class="form-row" style="margin-bottom: 8px">
+              <span class="tag" :class="(knowledge.money_flow.summary.main_net_5d || 0) >= 0 ? 'buy' : 'sell'">近5日主力净流入 {{ fmtMoney(knowledge.money_flow.summary.main_net_5d) }}</span>
+              <span class="tag" :class="(knowledge.money_flow.summary.main_net_20d || 0) >= 0 ? 'buy' : 'sell'">近20日主力净流入 {{ fmtMoney(knowledge.money_flow.summary.main_net_20d) }}</span>
+              <span class="tag muted">最新 {{ knowledge.money_flow.summary.latest_date }} · 主力净占比 {{ fmt(knowledge.money_flow.summary.main_net_pct_latest) }}%</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>交易日</th><th>收盘</th><th>涨跌%</th><th>主力净额</th><th>主力净占比</th><th>超大单</th><th>大单</th><th>中单</th><th>小单</th></tr></thead>
+                <tbody>
+                  <tr v-for="m in knowledge.money_flow.recent.slice(0, 15)" :key="m.trade_date">
+                    <td class="mono">{{ m.trade_date }}</td>
+                    <td class="mono">{{ fmt(m.close) }}</td>
+                    <td class="mono" :class="pctClass(m.pct_chg)">{{ fmtPct(m.pct_chg) }}</td>
+                    <td class="mono" :class="pctClass(m.main_net)">{{ fmtMoney(m.main_net) }}</td>
+                    <td class="mono">{{ fmt(m.main_net_pct) }}%</td>
+                    <td class="mono">{{ fmtMoney(m.super_large_net) }}</td>
+                    <td class="mono">{{ fmtMoney(m.large_net) }}</td>
+                    <td class="mono">{{ fmtMoney(m.medium_net) }}</td>
+                    <td class="mono">{{ fmtMoney(m.small_net) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div class="hint" style="margin-top: 6px">数据来源：东方财富资金流（近120个交易日，展示最近15天）；主力=超大单+大单；单位自动换算为万/亿。</div>
+            </div>
+          </template>
+          <div v-else class="empty">暂无资金流数据。点「更新知识库」拉取；若数据源限流，稍后再同步即可。</div>
+        </div>
+
+        <div v-else-if="kTab === 'announcements'">
+          <ul v-if="knowledge.announcements && knowledge.announcements.length" class="kn-list">
+            <li v-for="a in knowledge.announcements.slice(0, 20)" :key="a.id">
+              <span class="meta">{{ (a.publish_time || '').slice(0, 10) }}</span>
+              <a v-if="a.url" :href="a.url" target="_blank" rel="noopener">{{ a.title }}</a><span v-else>{{ a.title }}</span>
+            </li>
+          </ul>
+          <div v-else class="empty">暂无公告。点「更新知识库」从巨潮资讯拉取最近一年公告。</div>
+        </div>
+
+        <div v-else-if="kTab === 'news'">
+          <ul v-if="knowledge.news && knowledge.news.length" class="kn-list">
+            <li v-for="n in knowledge.news.slice(0, 20)" :key="n.id">
+              <span class="meta">{{ (n.published_at || '').slice(0, 16) }} · {{ n.source || '—' }}</span>
+              <a v-if="n.url" :href="n.url" target="_blank" rel="noopener">{{ n.title }}</a><span v-else>{{ n.title }}</span>
+            </li>
+          </ul>
+          <div v-else class="empty">暂无新闻。点「更新知识库」从东方财富拉取最近个股新闻。</div>
+        </div>
+
+        <div class="hint" style="margin-top: 8px">知识库为盘后辅助资料：公告/新闻按发布时间过滤，财务按报告期；LLM 分析会自动读取这份本地知识包。仅供参考，不构成投资建议。</div>
+      </template>
     </div>
   </template>`
 };

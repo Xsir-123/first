@@ -18,6 +18,7 @@ from .db import db_conn, now_str
 from .decision import generate_decision_card, get_latest_card, load_indicator_frame
 from .indicators import compute_indicators, latest_features
 from .jobs import run_daily
+from .knowledge import get_knowledge
 from .paper import PaperError
 from .providers import normalize_code
 
@@ -303,6 +304,22 @@ def stock_detail(code: str):
     }
 
 
+@router.get("/stocks/{code}/knowledge")
+def stock_knowledge(code: str):
+    c = _safe_code(code)
+    return get_knowledge(c)
+
+
+@router.post("/stocks/{code}/knowledge/sync")
+def stock_knowledge_sync(code: str):
+    c = _safe_code(code)
+    try:
+        res = prov.sync_knowledge(c, announcement_days=365, force_profile=False)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"同步知识库失败：{exc}")
+    return {"result": res, "knowledge": get_knowledge(c)}
+
+
 @router.post("/stocks/{code}/analyze")
 def analyze_stock(code: str, body: AnalyzeRequest):
     c = _safe_code(code)
@@ -315,6 +332,10 @@ def analyze_stock(code: str, body: AnalyzeRequest):
             # 刷新失败但已有旧数据时继续用旧数据；一点数据都没有则报错
             if prov.latest_quote_date(c) is None:
                 raise HTTPException(status_code=400, detail=f"刷新行情失败：{exc}")
+        try:
+            prov.sync_knowledge(c, announcement_days=60)
+        except Exception:
+            pass
     try:
         card = generate_decision_card(c, use_llm=body.use_llm)
     except ValueError as exc:

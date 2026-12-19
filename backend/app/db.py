@@ -86,6 +86,70 @@ CREATE TABLE IF NOT EXISTS decision_card (
 );
 CREATE INDEX IF NOT EXISTS idx_card_code_date ON decision_card(code, trade_date);
 
+CREATE TABLE IF NOT EXISTS company_profile (
+    code TEXT PRIMARY KEY,
+    name TEXT DEFAULT '',
+    full_name TEXT DEFAULT '',
+    industry TEXT DEFAULT '',
+    main_business TEXT DEFAULT '',
+    business_scope TEXT DEFAULT '',
+    intro TEXT DEFAULT '',
+    website TEXT DEFAULT '',
+    region TEXT DEFAULT '',
+    listing_date TEXT DEFAULT '',
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS financial_report (
+    code TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    revenue REAL, revenue_yoy REAL,
+    net_profit REAL, net_profit_yoy REAL,
+    deducted_profit REAL,
+    roe REAL, gross_margin REAL, net_margin REAL,
+    debt_ratio REAL, ocf REAL, eps REAL,
+    current_ratio REAL, quick_ratio REAL,
+    updated_at TEXT,
+    PRIMARY KEY (code, report_date)
+);
+
+CREATE TABLE IF NOT EXISTS announcement (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    publish_time TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT DEFAULT '',
+    source TEXT DEFAULT 'cninfo',
+    fetched_at TEXT,
+    UNIQUE (code, publish_time, title)
+);
+CREATE INDEX IF NOT EXISTS idx_ann_code_time ON announcement(code, publish_time);
+
+CREATE TABLE IF NOT EXISTS news_item (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    published_at TEXT NOT NULL,
+    title TEXT NOT NULL,
+    source TEXT DEFAULT '',
+    url TEXT DEFAULT '',
+    summary TEXT DEFAULT '',
+    fetched_at TEXT,
+    UNIQUE (code, url, title)
+);
+CREATE INDEX IF NOT EXISTS idx_news_code_time ON news_item(code, published_at);
+
+CREATE TABLE IF NOT EXISTS money_flow (
+    code TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    close REAL, pct_chg REAL,
+    main_net REAL, main_net_pct REAL,
+    super_large_net REAL, super_large_pct REAL,
+    large_net REAL, large_pct REAL,
+    medium_net REAL, medium_pct REAL,
+    small_net REAL, small_pct REAL,
+    PRIMARY KEY (code, trade_date)
+);
+
 CREATE TABLE IF NOT EXISTS paper_account (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,

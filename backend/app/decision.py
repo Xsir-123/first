@@ -13,6 +13,7 @@ from . import llm as llm_mod
 from .config import BENCHMARK_CODE, BENCHMARK_NAME, RULE_VERSION, get_llm_config
 from .db import db_conn, now_str
 from .indicators import INDICATOR_COLS, compute_indicators, latest_features
+from .knowledge import build_knowledge_context
 from .providers import normalize_code, valuation_features
 from .scoring import score
 
@@ -95,6 +96,13 @@ def _build_llm_context(code: str, name: str, trade_date: str, feats: dict, rule:
             "pct_chg": _safe(bench.get("pct_chg"), 2),
             "ma20": _safe(bench.get("ma20"), 2), "ma60": _safe(bench.get("ma60"), 2),
         }
+    try:
+        kctx = build_knowledge_context(code, trade_date)
+        # 只含 stock_name 说明知识库为空，不传给 LLM
+        if len(kctx) > 1:
+            context["knowledge"] = kctx
+    except Exception as exc:
+        logger.warning("读取知识库上下文失败 %s: %s", code, exc)
     return context
 
 

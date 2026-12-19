@@ -10,7 +10,7 @@ from .config import BENCHMARK_CODE, get_llm_config
 from .db import db_conn, log_fetch, now_str
 from .decision import generate_decision_card
 from .providers import (ensure_basic, latest_quote_date, normalize_code, sync_calendar,
-                        sync_index, sync_stock, sync_valuation)
+                        sync_index, sync_knowledge, sync_stock, sync_valuation)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,13 @@ def run_daily(use_llm: bool = True, codes: Optional[list[str]] = None) -> dict:
                 sync_valuation(code, today - dt.timedelta(days=380), today)
         except Exception as exc:
             item["warnings"].append(f"估值同步失败：{exc}")
+        # 3.5) 股票知识库：公司资料/财务/公告/新闻/资金流（演示股自动跳过；子项失败不影响出卡）
+        try:
+            kr = sync_knowledge(code, announcement_days=60)
+            if kr.get("errors"):
+                item["warnings"].append("部分知识库同步失败：" + "; ".join(kr["errors"])[:200])
+        except Exception as exc:
+            item["warnings"].append(f"知识库同步失败：{exc}")
         # 4) 决策卡
         try:
             card = generate_decision_card(code, use_llm=use_llm)

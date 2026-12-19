@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import html as html_lib
+import json
 import logging
 import re
 from typing import Optional
 
+import httpx
 import pandas as pd
 
 from .config import BENCHMARK_CODE, BENCHMARK_NAME
@@ -622,6 +625,10 @@ def backfill(codes: Optional[list[str]] = None, years: int = 2) -> dict:
                 sync_valuation(code, start, end)
             except Exception:
                 pass
+            try:
+                sync_knowledge(code, announcement_days=365)
+            except Exception:
+                pass
         except Exception as exc:
             item["error"] = str(exc)
         results.append(item)
@@ -635,3 +642,479 @@ def backfill(codes: Optional[list[str]] = None, years: int = 2) -> dict:
     cal = sync_calendar(start, min(end + dt.timedelta(days=45), dt.date(today.year + 1, 12, 31)))
     return {"ok": any(x["ok"] for x in results), "codes": results, "index_ok": idx_ok,
             "index_error": idx_err, "calendar_rows": cal, "range": [start.isoformat(), end.isoformat()]}
+
+
+# ---------------------------------------------------------------------------
+# 股票知识库：公司资料 / 财务摘要 / 公告 / 新闻 / 资金流
+# ---------------------------------------------------------------------------
+
+DEMO_PREFIX = "演示"
+
+
+def _clean_text(v) -> str:
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except Exception:
+        pass
+    s = html_lib.unescape(str(v))
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _num_val(v) -> Optional[float]:
+    if v is None:
+        return None
+    try:
+        if pd.isna(v):
+            return None
+    except Exception:
+        pass
+    if isinstance(v, (int, float)):
+        f = float(v)
+        return None if (f != f or f in (float("inf"), float("-inf"))) else f
+    s = str(v).strip().replace(",", "").replace("%", "")
+    mult = 1.0
+    if s.endswith("亿"):
+        s = s[:-1]; mult = 1e8
+    elif s.endswith("万"):
+        s = s[:-1]; mult = 1e4
+    try:
+        return float(s) * mult
+    except Exception:
+        return None
+
+
+def is_demo_stock(code: str) -> bool:
+    try:
+        with db_conn() as conn:
+            r = conn.execute("SELECT name FROM stock_basic WHERE code=?", (code,)).fetchone()
+        return bool(r and str(r["name"]).startswith(DEMO_PREFIX))
+    except Exception:
+        return False
+
+
+FIN_METRICS = {
+    "revenue": ["营业总收入"],
+    "net_profit": ["归母净利润"],
+    "deducted_profit": ["扣非净利润"],
+    "roe": ["净资产收益率(ROE)"],
+    "gross_margin": ["毛利率"],
+    "net_margin": ["销售净利率"],
+    "debt_ratio": ["资产负债率"],
+    "ocf": ["经营现金流量净额"],
+    "eps": ["基本每股收益"],
+    "revenue_yoy": ["营业总收入增长率"],
+    "net_profit_yoy": ["归属母公司净利润增长率"],
+    "current_ratio": ["流动比率"],
+    "quick_ratio": ["速动比率"],
+}
+
+
+def fetch_financial_abstract(code: str) -> list[dict]:
+    """新浪/akshare 财务摘要：宽表（指标 x 报告期）。返回最近 12 期关键指标。"""
+    code = normalize_code(code)
+    ak = _ak()
+    fn = getattr(ak, "stock_financial_abstract", None)
+    if fn is None:
+        raise RuntimeError("当前 akshare 没有 stock_financial_abstract 接口")
+    df = fn(symbol=code)
+    if df is None or len(df) == 0 or "指标" not in df.columns:
+        raise RuntimeError("财务摘要返回为空或格式异常")
+    period_cols = sorted([c for c in df.columns if re.fullmatch(r"\d{8}", str(c))], reverse=True)[:12]
+    if not period_cols:
+        raise RuntimeError("财务摘要没有报告期列")
+    rows = []
+    for pc in period_cols:
+        rd = _norm_date(str(pc))
+        if not rd:
+            continue
+        rec = {"report_date": rd}
+        for key, names in FIN_METRICS.items():
+            val = None
+            for nm in names:
+                sub = df[df["指标"].astype(str).str.strip() == nm]
+                for _, rr in sub.iterrows():
+                    val = _num_val(rr.get(pc))
+                    if val is not None:
+                        break
+                if val is not None:
+                    break
+            rec[key] = val
+        rows.append(rec)
+    if not rows:
+        raise RuntimeError("财务摘要没有可用数据")
+    return sorted(rows, key=lambda x: x["report_date"])
+
+
+def fetch_profile_cninfo(code: str) -> dict:
+    code = normalize_code(code)
+    ak = _ak()
+    fn = getattr(ak, "stock_profile_cninfo", None)
+    if fn is None:
+        raise RuntimeError("当前 akshare 没有 stock_profile_cninfo 接口")
+    df = fn(symbol=code)
+    if df is None or len(df) == 0:
+        raise RuntimeError("公司资料返回为空")
+    row = df.iloc[0]
+    def g(*keys):
+        for k in keys:
+            if k in df.columns:
+                s = _clean_text(row.get(k))
+                if s:
+                    return s
+        return ""
+    rec = {
+        "code": code,
+        "name": g("A股简称", "公司名称"),
+        "full_name": g("公司名称"),
+        "industry": g("所属行业"),
+        "main_business": g("主营业务"),
+        "business_scope": g("经营范围"),
+        "intro": g("机构简介"),
+        "website": g("官方网站"),
+        "region": g("注册地址", "办公地址"),
+        "listing_date": _norm_date(g("上市日期")) or g("上市日期"),
+    }
+    return rec
+
+
+def fetch_announcements_cninfo(code: str, start: date, end: date) -> list[dict]:
+    """巨潮资讯公告：按公告时间倒序。"""
+    code = normalize_code(code)
+    ak = _ak()
+    fn = getattr(ak, "stock_zh_a_disclosure_report_cninfo", None)
+    if fn is None:
+        raise RuntimeError("当前 akshare 没有公告接口")
+    df = fn(symbol=code, market="沪深京", keyword="", category="",
+            start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d"))
+    if df is None or len(df) == 0:
+        return []
+    out = []
+    for _, r in df.iterrows():
+        title = _clean_text(r.get("公告标题"))
+        pub = _clean_text(r.get("公告时间"))
+        url = _clean_text(r.get("公告链接"))
+        if not title or not pub:
+            continue
+        out.append({"publish_time": pub[:19], "title": title[:300], "url": url})
+    # 去重（同一秒同标题）
+    seen = set(); uniq = []
+    for x in sorted(out, key=lambda x: x["publish_time"], reverse=True):
+        k = (x["publish_time"], x["title"])
+        if k in seen:
+            continue
+        seen.add(k); uniq.append(x)
+    return uniq[:150]
+
+
+def fetch_news_em_direct(code: str, page_size: int = 30) -> list[dict]:
+    """东方财富个股新闻（直接 HTTP，绕开 akshare 的 certifi/curl 证书问题）。"""
+    code = normalize_code(code)
+    inner = {
+        "uid": "", "keyword": code, "type": ["cmsArticleWebOld"], "client": "web",
+        "clientType": "web", "clientVersion": "curr",
+        "param": {"cmsArticleWebOld": {"searchScope": "default", "sort": "time", "pageIndex": 1,
+                                        "pageSize": int(page_size), "preTag": "", "postTag": ""}},
+    }
+    params = {"cb": "jQuery123", "param": json.dumps(inner, ensure_ascii=False), "_": "1797680000000"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142.0.0.0 Safari/537.36",
+        "Referer": "https://so.eastmoney.com/news/s?keyword=" + code, "Accept": "*/*",
+    }
+    r = httpx.get("https://search-api-web.eastmoney.com/search/jsonp", params=params, headers=headers, timeout=20.0)
+    r.raise_for_status()
+    t = r.text.strip()
+    if "(" in t and t.endswith(")"):
+        j = json.loads(t[t.index("(") + 1: t.rindex(")")])
+    else:
+        j = json.loads(t)
+    items = (j.get("result") or {}).get("cmsArticleWebOld") or []
+    out = []
+    for it in items:
+        title = _clean_text(it.get("title"))
+        content = _clean_text(it.get("content"))
+        date = _clean_text(it.get("date"))
+        media = _clean_text(it.get("mediaName"))
+        acode = _clean_text(it.get("code"))
+        if not title:
+            continue
+        url = f"https://finance.eastmoney.com/a/{acode}.html" if acode else ""
+        out.append({"published_at": date[:19], "title": title[:200], "source": media[:50],
+                    "url": url, "summary": content[:500]})
+    return out[:page_size]
+
+
+def _moneyflow_from_points(points: list[str]) -> dict:
+    """东财 fflow klines 每行字段: 日期,主力净额,小单净额,中单净额,大单净额,超大单净额,
+    主力净占比,小单净占比,中单净占比,大单净占比,超大单净占比,收盘价,涨跌幅,-,-"""
+    d = _norm_date(points[0]) if len(points) > 0 else None
+    if not d:
+        return {}
+    def at(i):
+        return _num_val(points[i]) if len(points) > i else None
+    return {
+        "trade_date": d, "close": at(11), "pct_chg": at(12),
+        "main_net": at(1), "main_net_pct": at(6),
+        "small_net": at(2), "small_pct": at(7),
+        "medium_net": at(3), "medium_pct": at(8),
+        "large_net": at(4), "large_pct": at(9),
+        "super_large_net": at(5), "super_large_pct": at(10),
+    }
+
+
+def fetch_moneyflow_em(code: str) -> list[dict]:
+    """东方财富个股资金流（近 120 个交易日）。httpx 直连优先，失败再用 akshare。"""
+    code = normalize_code(code)
+    market = "bj" if market_prefix(code) == "bj" else ("sh" if market_prefix(code) == "sh" else "sz")
+    market_map = {"sh": 1, "sz": 0, "bj": 0}
+    out = []
+    direct_err = None
+    try:
+        params = {
+            "lmt": "0", "klt": "101", "secid": f"{market_map[market]}.{code}",
+            "fields1": "f1,f2,f3,f7",
+            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65",
+            "ut": "b2884a393a59ad64002292a3e90d46a5", "_": str(int(__import__("time").time() * 1000)),
+        }
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142.0.0.0 Safari/537.36",
+                   "Referer": "https://data.eastmoney.com/zjlx/detail.html"}
+        r = httpx.get("https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+                      params=params, headers=headers, timeout=20.0)
+        r.raise_for_status()
+        klines = ((r.json() or {}).get("data") or {}).get("klines") or []
+        for line in klines:
+            rec = _moneyflow_from_points(str(line).split(","))
+            if rec:
+                out.append(rec)
+    except Exception as exc:
+        direct_err = exc
+    akshare_err = None
+    if not out:
+        try:
+            ak = _ak()
+            fn = getattr(ak, "stock_fund_flow_individual_hist_em", None)
+            if fn is None:
+                raise RuntimeError("当前 akshare 没有资金流接口")
+            try:
+                df = fn(symbol=code, market=market)
+            except TypeError:
+                df = fn(symbol=code)
+            if df is None or len(df) == 0:
+                raise RuntimeError("资金流返回为空")
+            cmap = {
+                "日期": "trade_date", "收盘价": "close", "涨跌幅": "pct_chg",
+                "主力净流入-净额": "main_net", "主力净流入-净占比": "main_net_pct",
+                "超大单净流入-净额": "super_large_net", "超大单净流入-净占比": "super_large_pct",
+                "大单净流入-净额": "large_net", "大单净流入-净占比": "large_pct",
+                "中单净流入-净额": "medium_net", "中单净流入-净占比": "medium_pct",
+                "小单净流入-净额": "small_net", "小单净流入-净占比": "small_pct",
+            }
+            df = df.rename(columns={k: v for k, v in cmap.items() if k in df.columns})
+            if "trade_date" not in df.columns:
+                raise RuntimeError("资金流列无法识别")
+            for _, r in df.iterrows():
+                d = _norm_date(r.get("trade_date"))
+                if not d:
+                    continue
+                rec = {"trade_date": d}
+                for k in ("close", "pct_chg", "main_net", "main_net_pct", "super_large_net", "super_large_pct",
+                          "large_net", "large_pct", "medium_net", "medium_pct", "small_net", "small_pct"):
+                    rec[k] = _num_val(r.get(k))
+                out.append(rec)
+        except Exception as exc:
+            akshare_err = exc
+    if not out:
+        # 兜底：新浪个股资金流历史（r0_net 口径），返回近 120 个交易日
+        try:
+            prefix = market_prefix(code)
+            r = httpx.get(
+                "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs",
+                params={"daima": f"{prefix}{code}"},
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142.0.0.0 Safari/537.36",
+                         "Referer": "https://finance.sina.com.cn/"}, timeout=20.0)
+            r.raise_for_status()
+            arr = r.json()
+            for x in (arr or [])[:120]:
+                d = _norm_date(x.get("opendate"))
+                if not d:
+                    continue
+                chg = _num_val(x.get("changeratio"))
+                pct = _num_val(x.get("r0_ratio"))
+                out.append({
+                    "trade_date": d, "close": _num_val(x.get("trade")),
+                    "pct_chg": (chg * 100.0) if chg is not None else None,
+                    "main_net": _num_val(x.get("r0_net")), "main_net_pct": (pct * 100.0) if pct is not None else None,
+                    "super_large_net": None, "super_large_pct": None,
+                    "large_net": None, "large_pct": None,
+                    "medium_net": None, "medium_pct": None,
+                    "small_net": None, "small_pct": None,
+                })
+        except Exception as exc:
+            raise RuntimeError(f"资金流获取失败: em直连={direct_err}; akshare={akshare_err}; sina={exc}")
+    if not out:
+        raise RuntimeError("资金流返回为空")
+    out.sort(key=lambda x: x["trade_date"])
+    return out
+
+
+# ---------------------------- sync helpers ----------------------------
+
+def sync_profile(code: str, force: bool = False) -> dict:
+    code = normalize_code(code)
+    started = now_str()
+    if not force:
+        with db_conn() as conn:
+            r = conn.execute("SELECT updated_at FROM company_profile WHERE code=?", (code,)).fetchone()
+        if r and r["updated_at"]:
+            try:
+                age = (dt.datetime.now() - dt.datetime.strptime(r["updated_at"], "%Y-%m-%d %H:%M:%S")).days
+                if age < 30:
+                    return {"skipped": True, "rows": 0}
+            except Exception:
+                pass
+    try:
+        rec = fetch_profile_cninfo(code)
+        with db_conn() as conn:
+            conn.execute(
+                "INSERT INTO company_profile(code,name,full_name,industry,main_business,business_scope,intro,website,region,listing_date,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET name=excluded.name, full_name=excluded.full_name, "
+                "industry=excluded.industry, main_business=excluded.main_business, business_scope=excluded.business_scope, "
+                "intro=excluded.intro, website=excluded.website, region=excluded.region, listing_date=excluded.listing_date, updated_at=excluded.updated_at",
+                (code, rec["name"], rec["full_name"], rec["industry"], rec["main_business"], rec["business_scope"],
+                 rec["intro"], rec["website"], rec["region"], rec["listing_date"], now_str()),
+            )
+        log_fetch("sync_profile", code, "", "ok", 1, "", started)
+        return {"skipped": False, "rows": 1}
+    except Exception as exc:
+        log_fetch("sync_profile", code, "", "error", 0, str(exc), started)
+        raise
+
+
+def sync_financial(code: str) -> int:
+    code = normalize_code(code)
+    started = now_str()
+    try:
+        rows = fetch_financial_abstract(code)
+        with db_conn() as conn:
+            conn.executemany(
+                "INSERT INTO financial_report(code,report_date,revenue,revenue_yoy,net_profit,net_profit_yoy,deducted_profit,roe,"
+                "gross_margin,net_margin,debt_ratio,ocf,eps,current_ratio,quick_ratio,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(code,report_date) DO UPDATE SET revenue=excluded.revenue, revenue_yoy=excluded.revenue_yoy, "
+                "net_profit=excluded.net_profit, net_profit_yoy=excluded.net_profit_yoy, deducted_profit=excluded.deducted_profit, "
+                "roe=excluded.roe, gross_margin=excluded.gross_margin, net_margin=excluded.net_margin, debt_ratio=excluded.debt_ratio, "
+                "ocf=excluded.ocf, eps=excluded.eps, current_ratio=excluded.current_ratio, quick_ratio=excluded.quick_ratio, updated_at=excluded.updated_at",
+                [(code, r["report_date"], r.get("revenue"), r.get("revenue_yoy"), r.get("net_profit"), r.get("net_profit_yoy"),
+                  r.get("deducted_profit"), r.get("roe"), r.get("gross_margin"), r.get("net_margin"), r.get("debt_ratio"),
+                  r.get("ocf"), r.get("eps"), r.get("current_ratio"), r.get("quick_ratio"), now_str()) for r in rows],
+            )
+        log_fetch("sync_financial", code, rows[-1]["report_date"], "ok", len(rows), "", started)
+        return len(rows)
+    except Exception as exc:
+        log_fetch("sync_financial", code, "", "error", 0, str(exc), started)
+        raise
+
+
+def sync_announcements(code: str, days: int = 365) -> int:
+    code = normalize_code(code)
+    started = now_str()
+    today = dt.date.today()
+    try:
+        rows = fetch_announcements_cninfo(code, today - dt.timedelta(days=int(days)), today)
+        if rows:
+            with db_conn() as conn:
+                conn.executemany(
+                    "INSERT INTO announcement(code,publish_time,title,url,source,fetched_at) VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(code,publish_time,title) DO UPDATE SET url=excluded.url, fetched_at=excluded.fetched_at",
+                    [(code, r["publish_time"], r["title"], r["url"], "cninfo", now_str()) for r in rows],
+                )
+        log_fetch("sync_announcement", code, today.isoformat(), "ok", len(rows), "", started)
+        return len(rows)
+    except Exception as exc:
+        log_fetch("sync_announcement", code, today.isoformat(), "error", 0, str(exc), started)
+        raise
+
+
+def sync_news(code: str) -> int:
+    code = normalize_code(code)
+    started = now_str()
+    try:
+        rows = fetch_news_em_direct(code)
+        if rows:
+            with db_conn() as conn:
+                conn.executemany(
+                    "INSERT INTO news_item(code,published_at,title,source,url,summary,fetched_at) VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(code,url,title) DO UPDATE SET published_at=excluded.published_at, source=excluded.source, "
+                    "summary=excluded.summary, fetched_at=excluded.fetched_at",
+                    [(code, r["published_at"], r["title"], r["source"], r["url"], r["summary"], now_str()) for r in rows],
+                )
+        log_fetch("sync_news", code, dt.date.today().isoformat(), "ok", len(rows), "", started)
+        return len(rows)
+    except Exception as exc:
+        log_fetch("sync_news", code, dt.date.today().isoformat(), "error", 0, str(exc), started)
+        raise
+
+
+def sync_moneyflow(code: str) -> int:
+    code = normalize_code(code)
+    started = now_str()
+    try:
+        rows = fetch_moneyflow_em(code)
+        if rows:
+            with db_conn() as conn:
+                conn.executemany(
+                    "INSERT INTO money_flow(code,trade_date,close,pct_chg,main_net,main_net_pct,super_large_net,super_large_pct,"
+                    "large_net,large_pct,medium_net,medium_pct,small_net,small_pct) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(code,trade_date) DO UPDATE SET close=excluded.close, pct_chg=excluded.pct_chg, main_net=excluded.main_net, "
+                    "main_net_pct=excluded.main_net_pct, super_large_net=excluded.super_large_net, super_large_pct=excluded.super_large_pct, "
+                    "large_net=excluded.large_net, large_pct=excluded.large_pct, medium_net=excluded.medium_net, medium_pct=excluded.medium_pct, "
+                    "small_net=excluded.small_net, small_pct=excluded.small_pct",
+                    [(code, r["trade_date"], r.get("close"), r.get("pct_chg"), r.get("main_net"), r.get("main_net_pct"),
+                      r.get("super_large_net"), r.get("super_large_pct"), r.get("large_net"), r.get("large_pct"),
+                      r.get("medium_net"), r.get("medium_pct"), r.get("small_net"), r.get("small_pct")) for r in rows],
+                )
+        log_fetch("sync_moneyflow", code, rows[-1]["trade_date"] if rows else "", "ok", len(rows), "", started)
+        return len(rows)
+    except Exception as exc:
+        log_fetch("sync_moneyflow", code, "", "error", 0, str(exc), started)
+        raise
+
+
+def sync_knowledge(code: str, announcement_days: int = 365, force_profile: bool = False) -> dict:
+    """同步单只股票的知识库：公司资料、财务、公告、新闻、资金流。各子项失败互不影响。"""
+    code = normalize_code(code)
+    # 确保有基础名录（用于演示股识别）
+    with db_conn() as conn:
+        row = conn.execute("SELECT name FROM stock_basic WHERE code=?", (code,)).fetchone()
+    if row is None:
+        try:
+            ensure_basic(code)
+        except Exception:
+            pass
+    if is_demo_stock(code):
+        return {"ok": True, "skipped": True, "message": "演示数据不联网同步知识库",
+                "code": code, "profile": 0, "financial": 0, "announcements": 0, "news": 0, "moneyflow": 0, "errors": []}
+    res = {"ok": False, "skipped": False, "code": code, "profile": 0, "financial": 0,
+           "announcements": 0, "news": 0, "moneyflow": 0, "errors": []}
+    success = 0
+    try:
+        r = sync_profile(code, force=force_profile)
+        res["profile"] = "skipped(30天内已更新)" if r.get("skipped") else r.get("rows", 1)
+        success += 1
+    except Exception as exc:
+        res["errors"].append(f"profile: {str(exc)[:120]}")
+    for name, fn in (
+        ("financial", lambda: sync_financial(code)),
+        ("announcements", lambda: sync_announcements(code, days=announcement_days)),
+        ("news", lambda: sync_news(code)),
+        ("moneyflow", lambda: sync_moneyflow(code)),
+    ):
+        try:
+            res[name] = fn()
+            success += 1
+        except Exception as exc:
+            res["errors"].append(f"{name}: {str(exc)[:120]}")
+    res["ok"] = success > 0
+    return res

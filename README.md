@@ -13,6 +13,7 @@
 |---|---|
 | **自选总览** | 5–10 只自选股一张表：现价、涨跌、综合分、规则倾向、最终建议、置信度、LLM 状态、主要风险；支持加/删自选、一键「立即更新（拉行情+分析）」 |
 | **个股详情** | K 线（均线/成交量/MACD，可缩放）+ 完整**决策卡**：最终建议、规则分与四维子分、LLM 综合分析（摘要/理由/风险）、关键价位、操作建议、失效条件、估值/大盘辅助数据 |
+| **股票知识库（v1.1.0）** | 个股详情页新增知识库面板：公司资料、财务摘要（近 12 期）、资金流（近 120 日）、公告（近一年）、个股新闻；全部存本地 SQLite，带来源说明，并自动进入 LLM 综合分析的 `knowledge` 上下文 |
 | **规则引擎** | 趋势/量能/估值/市场环境四维打分（估值与大盘缺失时自动降权/重归一化），每条结论带数字解释与规则版本 |
 | **LLM 综合分析** | 兼容 OpenAI 接口（默认 DeepSeek）：读取已算好的行情/指标/规则/估值/大盘 JSON → 输出结构化建议（action/confidence/summary/reasons/risks）；**规则与 LLM 冲突时最终建议收敛为「观望」**；未配置 Key 或调用失败自动回退规则结论 |
 | **模拟交易（类同花顺模拟盘）** | 多账户、初始资金、按交易日收盘价买卖、**T+1**、100 股整数倍、佣金/过户费/印花税、持仓与盈亏、**每日净值曲线 vs 沪深300**、最大回撤/年化等指标；支持「按最新决策卡建议模拟交易」；不接实盘 |
@@ -176,7 +177,8 @@ astock/
 │  │  ├─ api.py           REST 路由（自选/决策/模拟/设置/日志）
 │  │  ├─ config.py        配置（路径/版本/LLM/费率）
 │  │  ├─ db.py            SQLite 连接、建表、fetch_log
-│  │  ├─ providers.py     数据源适配（akshare/baostock/估值/日历）
+│  │  ├─ providers.py     数据源适配（akshare/baostock/估值/日历/公司资料/财务/公告/新闻/资金流）
+│  │  ├─ knowledge.py     知识库读取、时点过滤、给 LLM 的知识包
 │  │  ├─ indicators.py    MA/MACD/KDJ/RSI/BOLL/ATR/量比等
 │  │  ├─ rules.py         规则库（确定性、可解释）
 │  │  ├─ scoring.py       维度分/总分/方向/置信度/关键位/建议
@@ -194,7 +196,7 @@ astock/
 └─ README.md
 ```
 
-**数据库表**：`stock_basic`、`watchlist`、`daily_quote`、`valuation_daily`、`trade_calendar`、`decision_card`、`fetch_log`、`paper_account`、`paper_order`（共 9 张）。
+**数据库表**：`stock_basic`、`watchlist`、`daily_quote`、`valuation_daily`、`trade_calendar`、`decision_card`、`fetch_log`、`paper_account`、`paper_order`、`company_profile`、`financial_report`、`announcement`、`news_item`、`money_flow`（共 14 张）。
 
 **主要 API**：
 - `GET /api/meta`
@@ -202,6 +204,8 @@ astock/
 - `GET /api/decisions/latest`
 - `GET /api/stocks/{code}/detail`
 - `POST /api/stocks/{code}/analyze` `{use_llm, refresh}`
+- `GET /api/stocks/{code}/knowledge`（公司资料/财务/公告/新闻/资金流）
+- `POST /api/stocks/{code}/knowledge/sync`（从公开数据源同步该股知识库）
 - `POST /api/jobs/run` `{use_llm}`；`GET /api/jobs/logs`
 - `GET/PUT /api/settings/llm`
 - `GET/POST /api/paper/accounts`；`GET/DELETE /api/paper/accounts/{id}`
@@ -269,8 +273,36 @@ git -c http.sslBackend=openssl -c http.proxy=http://127.0.0.1:7897 push -u origi
 
 ---
 
-## 14. 更新记录
+## 14. 股票知识库（v1.1.0）
 
+每只真实股票在本地 SQLite 里存五类“知识”，供详情页展示和 LLM 综合判断：
+
+| 表 | 内容 | 来源 | 说明 |
+|---|---|---|---|
+| `company_profile` | 公司全称、行业、主营业务、经营范围、机构简介、网站、上市日期 | 巨潮资讯 `stock_profile_cninfo` | 30 天内不重复拉取 |
+| `financial_report` | 近 12 期：营业总收入、营收同比、归母净利润、净利同比、扣非净利、ROE、毛利率、净利率、资产负债率、经营现金流、EPS、流动/速动比率 | 新浪/akshare `stock_financial_abstract` | **报告期口径，未含公告日期**；季报/中报/三季报为年初至报告期末累计 |
+| `announcement` | 公告标题、公告时间、链接（最近一年） | 巨潮资讯 `stock_zh_a_disclosure_report_cninfo` | 与 `code+publish_time+title` 去重 |
+| `news_item` | 个股新闻标题、时间、来源、链接、摘要（最近 30 条） | 东方财富搜索接口（httpx 直连） | 用 `code+publish_time` 时间过滤；LLM 只看标题日期来源 |
+| `money_flow` | 近 120 交易日：主力净额/净占比、超大单/大单/中单/小单 | 东方财富资金流优先；失败自动回退新浪 `r0_net` 口径 | 东财限流/SSL 失败时新浪兜底（无超大/大/中/小拆分，界面显示 —）；主力=超大单+大单（新浪回退为 r0_net 主力口径） |
+
+**采集入口**：
+- 个股详情页「**更新知识库**」按钮（同步五类，约 10–30 秒；个别源失败自动跳过并在消息中提示）；
+- `python scripts/knowledge_sync.py`（默认全部自选；`--codes 600519,000001 --days 365 --force-profile`）；
+- `python scripts/backfill.py` / `daily_run.py` / 自选页「立即更新」/ 加自选自动分析都会顺带同步；
+- 演示股票（名称以「演示·」开头）自动跳过，不联网取真实知识。
+
+**LLM 怎么用**：`decision._build_llm_context` 会附加 `knowledge` 字段（公司行业/主营、最近 4 期财务（亿元/百分比）、资金流最新与 5/20 日主力净额、最近 8 条公告与 8 条新闻标题），并在 system prompt 里要求引用时注明报告期/日期、不臆测正文。已实测 600519 的 LLM 回答引用了 2026 三季报 ROE 24.47%/毛利率 89.58%/负债率 11.9%、12-18 的 320 亿中期分红新闻与 12-12 权益分派公告。
+
+**时点与限制**：
+- 公告/新闻按发布日 ≤ 分析交易日过滤；财务按 `report_date <=` 过滤；回测（`scripts/backtest.py`）仍只用行情规则，不含本知识库与 LLM，避免未来函数；财务未存公告日期，若将来做含财务的严格回测需补公告日字段。
+- 新闻来自关键词搜索，含少量泛市场文章；LLM 只作线索、正文摘要限制 500 字；不保证完整性。
+- 知识库全部存本地 `data/astock.db`，不进 Git；数据版权归上游，仅供个人研究。
+
+---
+
+## 15. 更新记录
+
+- **v1.1.0**（2026-12-19）：新增股票知识库：公司资料/财务摘要/公告/新闻/资金流五张表 + 详情页 5 标签页 + 「更新知识库」按钮 + 同步接口；LLM 提示词接入知识包（实测引用三季报与分红公告）；资金流东财失败时新浪兜底；`scripts/knowledge_sync.py`；新增知识库单测（28 项 pytest 全过）。
 - **v1.0.0**（2026-12-19）：首个完整版本：自选股决策卡、规则打分、LLM 综合分析（DeepSeek 实测通过）、模拟交易、Vue 3 前端、25 项 pytest。
 - **v1.0.1**（2026-12-19）体验修复：
   - 模拟交易页新增「刷新」按钮；账户切换时清空旧数据并显示加载态；**每 15 秒自动刷新**，页面重新获得焦点时也静默刷新；下单/跟随建议/建户后立即刷新账户、持仓、委托与净值曲线；显示最近刷新时间。
