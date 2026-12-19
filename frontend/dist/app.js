@@ -617,7 +617,7 @@ const StockDetail = {
           <div class="card-title">辅助数据</div>
           <div v-if="data.valuation" class="kv"><span class="k">估值</span><span>PE(TTM) {{ fmt(data.valuation.pe_ttm) }}（近一年 {{ fmt(data.valuation.pe_percentile, 0) }}% 分位） · PB {{ fmt(data.valuation.pb) }}（近一年 {{ fmt(data.valuation.pb_percentile, 0) }}% 分位）</span></div>
           <div v-if="data.benchmark" class="kv"><span class="k">市场环境</span><span>沪深300 {{ fmt(data.benchmark.close) }}（{{ fmtPct(data.benchmark.pct_chg) }}）</span></div>
-          <div v-if="data.ml" class="kv"><span class="k">LightGBM</span><span>模型分位 <b class="mono">{{ fmt(data.ml.percentile, 0) }}%</b> · 排名 #{{ data.ml.rank }}/{{ data.ml.universe }} · {{ data.ml.trade_date }} <span class="hint">（{{ data.ml.model_version }}，纯量价因子研究版）</span>
+          <div v-if="data.ml" class="kv"><span class="k">LightGBM</span><span>模型分位 <b class="mono">{{ fmt(data.ml.percentile, 0) }}%</b> · 排名 #{{ data.ml.rank }}/{{ data.ml.universe }} · {{ data.ml.trade_date }} <span class="hint">（{{ data.ml.model_version }}，v2 量价/风险因子研究版）</span>
             <span v-if="data.ml.model_trust === 'weak'" class="warn"> ⚠ 样本外 RankIC {{ fmt(data.ml.model_test_rank_ic, 2) }}、回测超额 {{ fmtPct(data.ml.model_test_excess === null || data.ml.model_test_excess === undefined ? null : data.ml.model_test_excess * 100) }}（{{ data.ml.model_test_periods }} 期），预测力弱，暂不作买卖依据。</span></span></div>
           <div v-if="data.quote" class="kv"><span class="k">当日行情</span><span>开 {{ fmt(data.quote.open) }} 高 {{ fmt(data.quote.high) }} 低 {{ fmt(data.quote.low) }} 收 {{ fmt(data.quote.close) }} · 换手 {{ fmt(data.quote.turnover_rate) }}% · 成交额 {{ fmtAmount(data.quote.amount) }}</span></div>
         </div>
