@@ -180,7 +180,7 @@ const Watchlist = {
             <td><span v-if="it.final_action" class="tag" :class="actionClass(it.final_action)">{{ it.final_action }}</span><span v-else class="tag muted">—</span></td>
             <td>{{ it.llm_status === 'ok' ? (it.final_confidence || '—') : (it.confidence || '—') }}</td>
             <td :class="it.llm_status === 'ok' ? '' : 'muted'">{{ llmText(it) }}</td>
-            <td class="muted" style="max-width: 220px; font-size: 12px">{{ it.main_risk || '—' }}</td>
+            <td class="muted text-sm" style="max-width: 240px">{{ it.main_risk || '—' }}</td>
             <td><button class="btn btn-sm btn-danger" @click.stop="remove(it.code)">移除</button></td>
           </tr>
         </tbody>
@@ -247,6 +247,7 @@ const StockDetail = {
       if (!chartEl.value || !data.value) return;
       if (!chart) chart = echarts.init(chartEl.value);
       const hist = data.value.history || [];
+      const fs = currentFontScale();
       const dates = hist.map(r => r.trade_date);
       const kline = hist.map(r => [r.open, r.close, r.low, r.high]);
       const vol = hist.map(r => ({ value: r.volume, itemStyle: { color: r.close >= r.open ? '#f6465d' : '#0ecb81' } }));
@@ -255,17 +256,17 @@ const StockDetail = {
       const zoomStart = Math.max(0, 100 - (110 / Math.max(dates.length, 1)) * 100);
       const option = {
         backgroundColor: 'transparent', animation: false,
-        legend: { top: 0, left: 8, data: ['MA5', 'MA10', 'MA20', 'MA60'], textStyle: { color: '#8ea2c0', fontSize: 11 }, itemWidth: 14, itemHeight: 8 },
-        tooltip: { trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: '#4a6388' } }, backgroundColor: '#0f1728', borderColor: '#223250', textStyle: { color: '#e7eefb', fontSize: 12 } },
+        legend: { top: 0, left: 8, data: ['MA5', 'MA10', 'MA20', 'MA60'], textStyle: { color: '#8ea2c0', fontSize: Math.round(11 * fs) }, itemWidth: 14, itemHeight: 8 },
+        tooltip: { trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: '#4a6388' } }, backgroundColor: '#0f1728', borderColor: '#223250', textStyle: { color: '#e7eefb', fontSize: Math.round(12 * fs) } },
         axisPointer: { link: [{ xAxisIndex: 'all' }] },
         grid: [ { left: 58, right: 20, top: 32, height: '52%' }, { left: 58, right: 20, top: '64%', height: '12%' }, { left: 58, right: 20, top: '80%', height: '13%' } ],
         xAxis: [
           { type: 'category', gridIndex: 0, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#223250' } }, axisLabel: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
           { type: 'category', gridIndex: 1, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#223250' } }, axisLabel: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
-          { type: 'category', gridIndex: 2, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#223250' } }, axisLabel: { color: '#8ea2c0', fontSize: 10 }, axisTick: { show: false }, splitLine: { show: false } }
+          { type: 'category', gridIndex: 2, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#223250' } }, axisLabel: { color: '#8ea2c0', fontSize: Math.round(10 * fs) }, axisTick: { show: false }, splitLine: { show: false } }
         ],
         yAxis: [
-          { scale: true, gridIndex: 0, splitNumber: 4, axisLabel: { color: '#8ea2c0', fontSize: 10 }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { color: 'rgba(34,50,80,0.6)' } } },
+          { scale: true, gridIndex: 0, splitNumber: 4, axisLabel: { color: '#8ea2c0', fontSize: Math.round(10 * fs) }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { color: 'rgba(34,50,80,0.6)' } } },
           { scale: true, gridIndex: 1, splitNumber: 2, axisLabel: { show: false }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
           { scale: true, gridIndex: 2, splitNumber: 2, axisLabel: { show: false }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } }
         ],
@@ -375,7 +376,7 @@ const StockDetail = {
   <div class="page-head detail-head">
     <div>
       <button class="btn btn-sm btn-ghost" @click="emit('back')">← 返回自选</button>
-      <h1 style="margin-top: 8px">{{ data && data.basic ? data.basic.name : code }} <span class="muted" style="font-weight: 400; font-size: 14px">{{ code }}</span></h1>
+      <h1 style="margin-top: 8px">{{ data && data.basic ? data.basic.name : code }} <span class="muted code-inline">{{ code }}</span></h1>
       <p v-if="data" class="sub detail-sub">
         <span class="pill">{{ data.basic.industry || '行业未知' }}</span>
         <span>最新价 <b class="mono" :class="pctClass(data.quote.pct_chg)">{{ fmt(data.quote.close) }}</b></span>
@@ -879,7 +880,7 @@ const Paper = {
               <td class="mono" style="text-align:right">{{ fmt(o.amount) }}</td>
               <td class="mono" style="text-align:right">{{ fmt(o.fee) }}</td>
               <td class="muted">{{ o.source === 'signal' ? '决策卡' : '手动' }}</td>
-              <td class="muted" style="font-size:12px">{{ o.note || '—' }}</td>
+              <td class="muted text-sm">{{ o.note || '—' }}</td>
             </tr>
           </tbody>
         </table>
@@ -1034,9 +1035,9 @@ const System = {
             <td class="mono">{{ l.code || '—' }}</td>
             <td><span class="tag" :class="l.status === 'ok' ? 'blue' : 'sell'">{{ l.status }}</span></td>
             <td class="mono" style="text-align:right">{{ l.rows }}</td>
-            <td class="muted" style="font-size:12px; max-width:420px; word-break:break-all">{{ l.message || '—' }}</td>
-            <td class="muted mono" style="font-size:12px">{{ shortTime(l.started_at) }}</td>
-            <td class="muted mono" style="font-size:12px">{{ shortTime(l.finished_at) }}</td>
+            <td class="muted text-sm" style="max-width:420px; word-break:break-all">{{ l.message || '—' }}</td>
+            <td class="muted mono text-sm">{{ shortTime(l.started_at) }}</td>
+            <td class="muted mono text-sm">{{ shortTime(l.finished_at) }}</td>
           </tr>
         </tbody>
       </table>
@@ -1059,6 +1060,131 @@ const System = {
 /* ============================================================
  * App
  * ============================================================ */
+/* ============================================================
+ * v1.2.0：字体缩放 / Three.js 背景 / 滚动渐入
+ * ============================================================ */
+const FONT_KEY = 'astock_font_scale';
+const FONT_STEPS = [0.92, 1.0, 1.12, 1.25, 1.4];
+
+function applyFontScaleValue(scale) {
+  const s = Number(scale) || 1;
+  document.documentElement.style.setProperty('--font-scale', String(s));
+  document.documentElement.setAttribute('data-font', s >= 1.3 ? 'xl' : (s >= 1.12 ? 'lg' : 'md'));
+}
+function currentFontScale() {
+  try { return parseFloat(localStorage.getItem(FONT_KEY)) || 1; } catch (e) { return 1; }
+}
+
+function initBackground3D() {
+  if (!window.THREE || !window.WebGLRenderingContext) return;
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const canvas = document.getElementById('bg3d');
+  if (!canvas) return;
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
+  } catch (e) { return; }
+  try {
+    renderer.setClearColor(0x000000, 0);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / Math.max(window.innerHeight, 1), 0.1, 600);
+    camera.position.set(0, 0, 62);
+
+    // 粒子场
+    const COUNT = 420;
+    const pos = new Float32Array(COUNT * 3);
+    const col = new Float32Array(COUNT * 3);
+    const palette = [new THREE.Color(0x4f8cff), new THREE.Color(0x8b5cf6), new THREE.Color(0x22d3ee), new THREE.Color(0x9bbcff)];
+    for (let i = 0; i < COUNT; i++) {
+      pos[i * 3] = (Math.random() - 0.5) * 190;
+      pos[i * 3 + 1] = (Math.random() - 0.5) * 110;
+      pos[i * 3 + 2] = -120 + Math.random() * 150;
+      const c = palette[i % palette.length];
+      const dim = 0.55 + Math.random() * 0.45;
+      col[i * 3] = c.r * dim; col[i * 3 + 1] = c.g * dim; col[i * 3 + 2] = c.b * dim;
+    }
+    const pgeo = new THREE.BufferGeometry();
+    pgeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    pgeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    const pmat = new THREE.PointsMaterial({ size: 0.62, vertexColors: true, transparent: true, opacity: 0.78, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true });
+    const points = new THREE.Points(pgeo, pmat);
+    scene.add(points);
+
+    // 漂浮线框几何体
+    const shapes = [];
+    const defs = [
+      { geo: new THREE.IcosahedronGeometry(7.5, 0), color: 0x4f8cff, x: -42, y: 22, z: -28, op: 0.22 },
+      { geo: new THREE.OctahedronGeometry(5.5, 0), color: 0x8b5cf6, x: 48, y: -16, z: -38, op: 0.26 },
+      { geo: new THREE.TorusGeometry(6, 1.8, 8, 26), color: 0x22d3ee, x: 36, y: 26, z: -52, op: 0.18 },
+      { geo: new THREE.TetrahedronGeometry(5.8, 0), color: 0x6a8dff, x: -34, y: -26, z: -22, op: 0.20 }
+    ];
+    defs.forEach((d, i) => {
+      const m = new THREE.MeshBasicMaterial({ color: d.color, wireframe: true, transparent: true, opacity: d.op });
+      const mesh = new THREE.Mesh(d.geo, m);
+      mesh.position.set(d.x, d.y, d.z);
+      mesh.userData = { baseX: d.x, baseY: d.y, phase: i * 1.37 };
+      scene.add(mesh); shapes.push(mesh);
+    });
+
+    const mouse = { x: 0, y: 0 };
+    window.addEventListener('pointermove', (e) => {
+      mouse.x = (e.clientX / Math.max(window.innerWidth, 1) - 0.5) * 2;
+      mouse.y = (e.clientY / Math.max(window.innerHeight, 1) - 0.5) * 2;
+    }, { passive: true });
+
+    function resizeBg() {
+      const w = window.innerWidth, h = Math.max(window.innerHeight, 1);
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h; camera.updateProjectionMatrix();
+    }
+    window.addEventListener('resize', resizeBg);
+    resizeBg();
+
+    let raf = null, running = true, last = performance.now();
+    function tick(now) {
+      if (!running) return;
+      raf = requestAnimationFrame(tick);
+      const dt = Math.min((now - last) / 1000, 0.05); last = now;
+      const t = now * 0.001;
+      points.rotation.y += dt * 0.012;
+      points.rotation.x = Math.sin(t * 0.06) * 0.05;
+      shapes.forEach((s, i) => {
+        s.rotation.x += dt * (0.05 + 0.018 * i);
+        s.rotation.y += dt * (0.07 + 0.014 * i);
+        s.position.y = s.userData.baseY + Math.sin(t * (0.32 + i * 0.07) + s.userData.phase) * 3.2;
+        s.position.x = s.userData.baseX + Math.sin(t * 0.19 + i) * 2.2;
+      });
+      camera.position.x += (mouse.x * 7 - camera.position.x) * Math.min(1, dt * 1.4);
+      camera.position.y += (-mouse.y * 4 - camera.position.y) * Math.min(1, dt * 1.4);
+      camera.lookAt(0, 0, 0);
+      renderer.render(scene, camera);
+    }
+    raf = requestAnimationFrame(tick);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) { running = false; cancelAnimationFrame(raf); }
+      else if (!running) { running = true; last = performance.now(); raf = requestAnimationFrame(tick); }
+    });
+  } catch (e) {
+    try { renderer.dispose(); } catch (e2) {}
+  }
+}
+
+let revealObserver = null;
+function setupReveal() {
+  if (!('IntersectionObserver' in window)) return;
+  const els = document.querySelectorAll('.card:not(.reveal-bound)');
+  if (!els.length) return;
+  if (!revealObserver) {
+    revealObserver = new IntersectionObserver((entries) => {
+      entries.forEach((en) => {
+        if (en.isIntersecting) { en.target.classList.add('in'); revealObserver.unobserve(en.target); }
+      });
+    }, { threshold: 0.04, rootMargin: '0px 0px -3% 0px' });
+  }
+  els.forEach((el) => { el.classList.add('reveal-bound'); revealObserver.observe(el); });
+}
+
 const App = {
   components: { Watchlist, StockDetail, Paper, System },
   setup() {
@@ -1066,13 +1192,47 @@ const App = {
     const meta = ref(null);
     const selected = ref('');
     const metaError = ref('');
+    const fontIdx = ref(1);
+    const fontPct = computed(() => Math.round(FONT_STEPS[fontIdx.value] * 100));
+    let revealTimer = null;
+    let domObserver = null;
+
+    function setFontIndex(i) {
+      fontIdx.value = Math.max(0, Math.min(FONT_STEPS.length - 1, i));
+      applyFontScaleValue(FONT_STEPS[fontIdx.value]);
+      try { localStorage.setItem(FONT_KEY, String(FONT_STEPS[fontIdx.value])); } catch (e) {}
+    }
+    function incFont() { if (fontIdx.value < FONT_STEPS.length - 1) setFontIndex(fontIdx.value + 1); }
+    function decFont() { if (fontIdx.value > 0) setFontIndex(fontIdx.value - 1); }
+    function resetFont() { setFontIndex(1); }
+    function loadSavedFont() {
+      let saved = null;
+      try { saved = parseFloat(localStorage.getItem(FONT_KEY)); } catch (e) {}
+      if (saved) {
+        const found = FONT_STEPS.findIndex((s) => Math.abs(s - saved) < 0.01);
+        if (found >= 0) fontIdx.value = found;
+      }
+      applyFontScaleValue(FONT_STEPS[fontIdx.value]);
+    }
+
     async function loadMeta() {
       try { meta.value = await api.meta(); metaError.value = ''; } catch (e) { metaError.value = e.message; }
     }
-    function go(v) { view.value = v; if (v !== 'detail') selected.value = ''; }
+    function go(v) { view.value = v; if (v !== 'detail') selected.value = ''; window.scrollTo({ top: 0 }); }
     function openStock(code) { selected.value = code; view.value = 'detail'; window.scrollTo({ top: 0 }); }
-    onMounted(loadMeta);
-    return { view, meta, selected, metaError, loadMeta, go, openStock };
+    onMounted(() => {
+      loadMeta();
+      loadSavedFont();
+      initBackground3D();
+      setupReveal();
+      if ('MutationObserver' in window) {
+        domObserver = new MutationObserver(() => { clearTimeout(revealTimer); revealTimer = setTimeout(setupReveal, 160); });
+        const root = document.getElementById('app');
+        if (root) domObserver.observe(root, { childList: true, subtree: true });
+      }
+    });
+    onBeforeUnmount(() => { if (domObserver) domObserver.disconnect(); clearTimeout(revealTimer); });
+    return { view, meta, selected, metaError, loadMeta, go, openStock, fontIdx, FONT_STEPS, fontPct, incFont, decFont, resetFont };
   },
   template: `
   <header class="topbar">
@@ -1082,6 +1242,11 @@ const App = {
       <button :class="{ active: view === 'paper' }" @click="go('paper')">模拟交易</button>
       <button :class="{ active: view === 'system' }" @click="go('system')">系统 / 日志</button>
     </nav>
+    <div class="font-ctl" title="调节界面字号（自动记住；字体放大后布局自动换行/堆叠）">
+      <button @click="decFont" :disabled="fontIdx === 0" aria-label="减小字号">A−</button>
+      <span class="font-pct" @click="resetFont" title="点击恢复标准字号">{{ fontPct }}%</span>
+      <button @click="incFont" :disabled="fontIdx === FONT_STEPS.length - 1" aria-label="增大字号">A+</button>
+    </div>
     <div class="top-meta">
       <span v-if="meta" class="tag muted">数据日期 {{ meta.latest_trade_date || '暂无' }}</span>
       <span v-if="meta && meta.llm_configured" class="tag blue">LLM 已配置 · {{ meta.llm.model }}</span>
