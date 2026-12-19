@@ -1,0 +1,13 @@
+{
+  "id": "uzi-skill",
+  "name": "UZI 投资大佬导师",
+  "version": "3.9.4-local",
+  "description": "借鉴 wbh604/UZI-Skill（MIT）investor-panel：用 51 位投资大佬/游资的思维框架当老师，结合本地数据给出买/不买/观望的明确建议。",
+  "author": "UZI-Skill by FloatFu-true (MIT) · adapted for astock",
+  "license": "MIT",
+  "icon": "🧭",
+  "type": "chat_skill",
+  "entry": "plugin.py",
+  "enabled": true,
+  "source": "https://github.com/wbh604/UZI-Skill"
+}

@@ -1,0 +1,13 @@
+{
+  "id": "daily-analysis",
+  "name": "每日盘后分析清单",
+  "version": "1.0.0",
+  "description": "借鉴 chjm-ai/stock-daily-analysis-skill（MIT，248★）的每日分析思路：技术面/基本面/资金面/消息面四段式清单，给明确可执行结论。",
+  "author": "inspired by chjm-ai/stock-daily-analysis-skill (MIT) · adapted for astock",
+  "license": "MIT",
+  "icon": "📋",
+  "type": "chat_skill",
+  "entry": "plugin.py",
+  "enabled": true,
+  "source": "https://github.com/chjm-ai/stock-daily-analysis-skill"
+}

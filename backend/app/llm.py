@@ -70,7 +70,7 @@ def build_messages(context: dict) -> list[dict]:
     ]
 
 
-def _call_chat(config: dict, messages: list[dict]) -> str:
+def _call_chat(config: dict, messages: list[dict], max_tokens: int = 1200, timeout: float = 60.0) -> str:
     """调用 OpenAI 兼容的 /chat/completions。独立函数便于测试 mock。"""
     base = (config.get("base_url") or "").rstrip("/")
     url = base + "/chat/completions"
@@ -78,12 +78,12 @@ def _call_chat(config: dict, messages: list[dict]) -> str:
         "model": config.get("model") or "deepseek-chat",
         "messages": messages,
         "temperature": 0.2,
-        "max_tokens": 1200,
+        "max_tokens": int(max_tokens),
         "stream": False,
     }
     headers = {"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"}
     try:
-        resp = httpx.post(url, headers=headers, json=payload, timeout=60.0)
+        resp = httpx.post(url, headers=headers, json=payload, timeout=float(timeout))
     except Exception as exc:
         raise LlmError(f"调用 LLM 失败: {type(exc).__name__}: {exc}") from exc
     if resp.status_code != 200:

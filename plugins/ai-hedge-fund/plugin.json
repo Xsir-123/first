@@ -1,0 +1,13 @@
+{
+  "id": "ai-hedge-fund",
+  "name": "AI 对冲基金评审团",
+  "version": "1.0.0",
+  "description": "借鉴 virattt/ai-hedge-fund（MIT，65k★）的多智能体结构：基本面/情绪/估值/技术/风控/组合经理分别发言，最后给仓位与操作建议。",
+  "author": "inspired by virattt/ai-hedge-fund (MIT) · adapted for astock",
+  "license": "MIT",
+  "icon": "🏦",
+  "type": "chat_skill",
+  "entry": "plugin.py",
+  "enabled": true,
+  "source": "https://github.com/virattt/ai-hedge-fund"
+}

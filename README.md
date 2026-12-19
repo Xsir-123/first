@@ -13,6 +13,9 @@
 |---|---|
 | **自选总览** | 5–10 只自选股一张表：现价、涨跌、综合分、规则倾向、最终建议、置信度、LLM 状态、主要风险；支持加/删自选、一键「立即更新（拉行情+分析）」 |
 | **个股详情** | K 线（均线/成交量/MACD，可缩放）+ 完整**决策卡**：最终建议、规则分与四维子分、LLM 综合分析（摘要/理由/风险）、关键价位、操作建议、失效条件、估值/大盘辅助数据 |
+| **AI 导师对话（v1.3.0）** | 顶栏「AI 导师」页：可切换 3 个技能插件（UZI 投资大佬导师 / AI 对冲基金评审团 / 每日盘后分析清单）；选股票后以老师口吻回答“买/不买/观望”，必给操作倾向+置信度+理由+风险+改变条件；对话历史按股票+技能存本地 SQLite；插件可启停 |
+| **LightGBM 因子模型（v1.3.0，研究版）** | `scripts/ml_train.py`：腾讯前复权日K + HS300 抽样 152 只（含自选真实股）→ 19 个量价/市场因子 → 时序切分训练 → 样本外 RankIC / 分组 / 20日调仓回测 → 最新分位写入 `ml_score`；自选总览显示「模型分位」，详情辅助数据显示模型分与样本外警告；**当前 v1 测试期 RankIC 为负，已标「弱/研究版」，不作买卖依据** |
+| **插件系统（v1.3.0）** | `astock/plugins/<插件>/`（plugin.json + plugin.py）自动发现，`ctx.register_chat_skill(...)` 注册导师技能；`GET /api/plugins`、`POST /api/plugins/{id}/toggle`；状态 `data/plugins_state.json`；现有 providers/rules/llm/paper/knowledge 结构不改 |
 | **股票知识库（v1.1.0）** | 个股详情页新增知识库面板：公司资料、财务摘要（近 12 期）、资金流（近 120 日）、公告（近一年）、个股新闻；全部存本地 SQLite，带来源说明，并自动进入 LLM 综合分析的 `knowledge` 上下文 |
 | **规则引擎** | 趋势/量能/估值/市场环境四维打分（估值与大盘缺失时自动降权/重归一化），每条结论带数字解释与规则版本 |
 | **LLM 综合分析** | 兼容 OpenAI 接口（默认 DeepSeek）：读取已算好的行情/指标/规则/估值/大盘 JSON → 输出结构化建议（action/confidence/summary/reasons/risks）；**规则与 LLM 冲突时最终建议收敛为「观望」**；未配置 Key 或调用失败自动回退规则结论 |
@@ -306,8 +309,55 @@ git -c http.sslBackend=openssl -c http.proxy=http://127.0.0.1:7897 push -u origi
 
 ---
 
-## 15. 更新记录
+## 15. AI 导师、插件系统与 LightGBM（v1.3.0）
 
+### 15.1 LightGBM 因子模型（研究基线 v1，测试期预测力为负）
+
+```powershell
+# 拉取腾讯前复权日K（HS300 抽样 150 + 自选真实股，共 152 只）并训练
+.\.venv\Scripts\python.exe scripts\ml_train.py --universe 150 --force-fetch
+# 只重新训练（用已缓存 ml_daily）
+.\.venv\Scripts\python.exe scripts\ml_train.py --train-only
+```
+- 安装：`uv pip install --python .venv\Scripts\python.exe lightgbm`（4.7.0，CPU 训练）。
+- 数据：腾讯 `web.ifzq.gtimg.cn` 前复权日K，接口固定返回最近 **640 根**（约 2.6 年，2024-05 ~ 2026-12-18）；HS300 名单来自 baostock（baostock 历史接口本机被限流，仅用它取名单）。
+- 特征（19 个，纯量价+市场）：ret5/10/20/60、vol20/60、bias5/10/20/60、rsi14、amp20、up_ratio20、log_vol20、vol_ratio、市场 ret20/60 与 MA20/60 偏离；**不含财务/估值/行业因子**。
+- 标签：未来 20 个交易日收益 − 当日横截面均值（1%/99% 缩尾）；LightGBM 回归预测横截面超额收益，输出分位/排名。
+- 训练面板：**83,287 条样本、152 只股票（含自选 4 只真实股）、560 个交易日**；时序切分：
+  - train 2024-07-30 ~ 2026-01-20（53,114 条）
+  - valid 2026-01-21 ~ 2026-06-09（13,447 条）
+  - test 2026-06-10 ~ 2026-11-20（16,726 条）
+- **真实结果（不粉饰）**：
+  - 验证集：RankIC 均值 +0.077、ICIR 0.33、Top20%-Bottom20% 20日均值 +9.09%，看起来有信号；
+  - **测试集：RankIC 均值 −0.261、ICIR −0.756、RankIC 为正的天数仅 24.3%、Top20%-Bottom20% 20日均值 −8.35%**；
+  - 每 20 交易日调仓、买预测前 20 名、扣 0.2%/期成本：测试期 6 期，Top20 平均每期 −4.35%，同期股票池等权 −1.50%，**平均超额 −2.85%/期，胜率 33.3%，累计 Top20 −25.1% vs 股票池 −8.8%**。
+  - 结论：这版纯量价 LightGBM 出现明显样本内/验证→测试的失效（风格反转/过拟合），**预测力为负，只能作为研究管线与基线，不能当买卖信号**。UI 标「弱 · 研究版」，AI 导师提示词强制它在 RankIC 弱时降权。
+- 模型与产物（本地，不入 Git）：`data/models/lgbm_rank_v1.txt`、`data/models/lgbm_meta.json`；最新 2026-12-18 打分存 `ml_score`（152 只）；`ml_daily` 为训练面板（本地库体积约 10 MB 级）。
+- 下一步改进方向：加入财务/估值/行业/资金流与新闻情绪因子、拉长历史（baostock 恢复或换源）、做 **walk-forward 滚动样本外** 与参数稳定性检验、避免只用当前 HS300 成分（幸存者偏差）、考虑行业中性化与涨跌停/停牌可交易性约束。
+
+### 15.2 AI 导师对话 + 插件系统
+
+- 顶栏新增「**AI 导师**」：
+  - 左侧选导师技能（3 个）：**🧭 UZI 投资大佬导师**（51 位投资大佬/游资评审团，借鉴 MIT 的 [wbh604/UZI-Skill](https://github.com/wbh604/UZI-Skill) 的 `investor-panel` 资产，保留其 LICENSE 与卡片/流派参考）；**🏦 AI 对冲基金评审团**（借鉴 MIT 的 [virattt/ai-hedge-fund](https://github.com/virattt/ai-hedge-fund) 多智能体分工：基本面/情绪/估值/技术/风控/组合经理 + 大师视角，自写提示词）；**📋 每日盘后分析清单**（借鉴 MIT 的 [chjm-ai/stock-daily-analysis-skill](https://github.com/chjm-ai/stock-daily-analysis-skill) 的每日四段式复盘，自写提示词）。
+  - 选股票（自选列表）→ 问“能买吗 / 持仓怎么办 / 大佬们怎么看” → 导师根据**本地数据快照**回答：最新决策卡（规则+LLM）、本地知识库（财务/资金流/公告/新闻）、LightGBM 模型分与样本外指标；强制给：操作倾向（6 选 1）+ 置信度（高/中/低）+ 核心理由 + 风险 + 改变条件；引用数字必须来自快照，缺失要明说；结尾固定不构成投资建议。
+  - 对话历史按 `code + skill_id` 存 `chat_message` 表，可刷新/清空；starter 快捷问题。
+  - 实测（600519，UZI 导师）：7 秒返回约千字，结论「观望、置信度低」，引用了 PE 分位 97.8%、三季报 ROE 24.47%/净利同比 −0.25%、12-18 主力净流入 8.099 亿/近 20 日 52.434 亿、中期分红每股 25.6 元/320 亿，并主动指出 LightGBM 测试 IC −0.26 只能当噪音。
+- **插件系统**（`backend/app/plugins.py` + `astock/plugins/`）：
+  - 每个插件 = 一个文件夹（`plugin.json` + `plugin.py`），`def register(ctx): ctx.register_chat_skill(...)`；
+  - 自动发现 3 个内置插件；`GET /api/plugins` 返回插件/技能；`POST /api/plugins/{id}/toggle {"enabled": false}` 停用/启用，状态存 `data/plugins_state.json`，停用后该技能立即从 AI 导师页消失；
+  - 说明：**不重写现有结构**——现有 providers/rules/llm/paper/knowledge 照旧工作，插件层只是在外围“包一层”；目前开放的能力钩子是 chat skill，后续按需扩展 data provider/factor/api router/UI panel 等钩子即可，详见 `plugins/README.md`。
+- 新增 API：`GET /api/plugins`、`POST /api/plugins/{plugin_id}/toggle`、`GET /api/chat/{code}/history?skill=`、`POST /api/chat/{code}`、`DELETE /api/chat/{code}?skill=`、`GET /api/ml/model`、`GET /api/ml/scores`。
+- 新增测试：`backend/tests/test_plugins_chat.py`（插件列表/启停、对话历史与清空、模型分 API/自选字段）；全量 **31 passed**。
+
+---
+
+## 16. 更新记录
+
+- **v1.3.0**（2026-12-19）插件化 + AI 导师对话 + LightGBM 真实训练：
+  - LightGBM 训练管线 `scripts/ml_train.py`（腾讯前复权 640 根 × HS300 抽样 150 + 自选真实股；83,287 样本；19 量价/市场因子）；训练得到模型，样本外测试 RankIC −0.261、回测超额为负，UI 与报告如实标「弱 · 研究版」不作买卖依据；自选总览新增「模型分位」列，详情辅助数据新增 LightGBM 行与样本外警告。
+  - 插件系统 `backend/app/plugins.py` + `plugins/`（UZI-Skill、AI 对冲基金、每日盘后分析清单 3 个插件/技能）；`/api/plugins` 列表与开关、状态文件；原文与许可见各插件目录/LICENSE。
+  - 「AI 导师」对话页：3 个可切换技能、选股、starter 问题、真实多轮对话、历史入库/清空、插件启停；上下文含决策卡+知识库+LightGBM 分与模型评估；实测 UZI 导师引用全部数据并给「观望·低」。
+  - 修复：LightGBM 模型文件保存改用 Python 写文本（绕开 C++ 接口在中文路径/ACL 下失败）；最新打分日期修正为 2026-12-18（特征日，不再用带标签的旧日期）。
 - **v1.2.0**（2026-12-19）UI 质感升级 + 字体调节：
   - **字体调节**：顶栏新增 `A− / 百分比 / A+`，5 档（92% / 100% / 112% / 125% / 140%），点击百分比恢复标准；设置写入 localStorage 自动记住；CSS 全站字号统一用 `calc(px * var(--font-scale))` 缩放，ECharts 图例/坐标轴/提示字号同步缩放；字体放到 125%+ 时详情页自动改为单列、窄表格横向滚动、卡片内元素自动换行；点击顶栏或 A+/A− 立即生效。
   - **材质**：毛玻璃 topbar/卡片（backdrop-filter blur + saturate）、柔阴影、渐变网格背景 + 缓慢漂移的极光层、SVG 颗粒纹理（feTurbulence）、按钮/输入框渐变内高光。

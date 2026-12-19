@@ -30,6 +30,12 @@ const api = {
   analyze: (code, body) => request('/api/stocks/' + encodeURIComponent(code) + '/analyze', { method: 'POST', body: JSON.stringify(body) }),
   knowledge: (code) => request('/api/stocks/' + encodeURIComponent(code) + '/knowledge'),
   syncKnowledge: (code) => request('/api/stocks/' + encodeURIComponent(code) + '/knowledge/sync', { method: 'POST', body: JSON.stringify({}) }),
+  plugins: () => request('/api/plugins'),
+  togglePlugin: (id, enabled) => request('/api/plugins/' + encodeURIComponent(id) + '/toggle', { method: 'POST', body: JSON.stringify({ enabled }) }),
+  chatHistory: (code, skill) => request('/api/chat/' + encodeURIComponent(code) + '/history?skill=' + encodeURIComponent(skill)),
+  chatAsk: (code, payload) => request('/api/chat/' + encodeURIComponent(code), { method: 'POST', body: JSON.stringify(payload) }),
+  chatClear: (code, skill) => request('/api/chat/' + encodeURIComponent(code) + '?skill=' + encodeURIComponent(skill), { method: 'DELETE' }),
+  mlModel: () => request('/api/ml/model'),
   runJobs: (use_llm = true) => request('/api/jobs/run', { method: 'POST', body: JSON.stringify({ use_llm }) }),
   logs: (limit = 30) => request('/api/jobs/logs?limit=' + limit),
   getLlmSettings: () => request('/api/settings/llm'),
@@ -167,7 +173,7 @@ const Watchlist = {
         <thead>
           <tr>
             <th>代码 / 名称</th><th style="text-align:right">现价</th><th style="text-align:right">涨跌幅</th>
-            <th style="text-align:right">综合分</th><th>规则倾向</th><th>最终建议</th><th>置信度</th><th>LLM 分析</th><th>主要风险</th><th></th>
+            <th style="text-align:right">综合分</th><th>规则倾向</th><th>最终建议</th><th>置信度</th><th style="text-align:right" title="LightGBM 预测未来20日超额收益的横截面分位（0-100，越高越靠前）">模型分位</th><th>LLM 分析</th><th>主要风险</th><th></th>
           </tr>
         </thead>
         <tbody>
@@ -179,6 +185,13 @@ const Watchlist = {
             <td><span v-if="it.direction" class="tag" :class="dirClass(it.direction)">{{ it.direction }}</span><span v-else class="tag muted">未分析</span></td>
             <td><span v-if="it.final_action" class="tag" :class="actionClass(it.final_action)">{{ it.final_action }}</span><span v-else class="tag muted">—</span></td>
             <td>{{ it.llm_status === 'ok' ? (it.final_confidence || '—') : (it.confidence || '—') }}</td>
+            <td class="mono" style="text-align:right">
+              <template v-if="it.ml_percentile !== undefined && it.ml_percentile !== null">
+                <span :class="it.ml_percentile >= 70 ? 'up' : (it.ml_percentile <= 30 ? 'down' : '')">{{ fmt(it.ml_percentile, 0) }}<small class="muted"> 分位</small></span>
+                <div class="text-sm muted">#{{ it.ml_rank }}/{{ it.ml_universe }}<span v-if="it.ml_weak" class="warn" title="样本外 RankIC 弱/为负，仅作研究参考，不作买卖依据"> · 弱</span></div>
+              </template>
+              <span v-else class="muted">—</span>
+            </td>
             <td :class="it.llm_status === 'ok' ? '' : 'muted'">{{ llmText(it) }}</td>
             <td class="muted text-sm" style="max-width: 240px">{{ it.main_risk || '—' }}</td>
             <td><button class="btn btn-sm btn-danger" @click.stop="remove(it.code)">移除</button></td>
@@ -604,6 +617,8 @@ const StockDetail = {
           <div class="card-title">辅助数据</div>
           <div v-if="data.valuation" class="kv"><span class="k">估值</span><span>PE(TTM) {{ fmt(data.valuation.pe_ttm) }}（近一年 {{ fmt(data.valuation.pe_percentile, 0) }}% 分位） · PB {{ fmt(data.valuation.pb) }}（近一年 {{ fmt(data.valuation.pb_percentile, 0) }}% 分位）</span></div>
           <div v-if="data.benchmark" class="kv"><span class="k">市场环境</span><span>沪深300 {{ fmt(data.benchmark.close) }}（{{ fmtPct(data.benchmark.pct_chg) }}）</span></div>
+          <div v-if="data.ml" class="kv"><span class="k">LightGBM</span><span>模型分位 <b class="mono">{{ fmt(data.ml.percentile, 0) }}%</b> · 排名 #{{ data.ml.rank }}/{{ data.ml.universe }} · {{ data.ml.trade_date }} <span class="hint">（{{ data.ml.model_version }}，纯量价因子研究版）</span>
+            <span v-if="data.ml.model_trust === 'weak'" class="warn"> ⚠ 样本外 RankIC {{ fmt(data.ml.model_test_rank_ic, 2) }}、回测超额 {{ fmtPct(data.ml.model_test_excess === null || data.ml.model_test_excess === undefined ? null : data.ml.model_test_excess * 100) }}（{{ data.ml.model_test_periods }} 期），预测力弱，暂不作买卖依据。</span></span></div>
           <div v-if="data.quote" class="kv"><span class="k">当日行情</span><span>开 {{ fmt(data.quote.open) }} 高 {{ fmt(data.quote.high) }} 低 {{ fmt(data.quote.low) }} 收 {{ fmt(data.quote.close) }} · 换手 {{ fmt(data.quote.turnover_rate) }}% · 成交额 {{ fmtAmount(data.quote.amount) }}</span></div>
         </div>
       </div>
@@ -1061,6 +1076,197 @@ const System = {
  * App
  * ============================================================ */
 /* ============================================================
+ * AI 导师 · 对话（插件技能）
+ * ============================================================ */
+const TeacherChat = {
+  setup() {
+    const plugins = ref([]);
+    const skills = ref([]);
+    const watch = ref([]);
+    const code = ref('');
+    const skillId = ref('uzi-skill');
+    const messages = ref([]);
+    const input = ref('');
+    const error = ref('');
+    const notice = ref('');
+    const loading = ref(false);
+    const sending = ref(false);
+    const chatScroll = ref(null);
+    const savedKey = 'astock_chat_state';
+    const currentSkill = computed(() => skills.value.find(s => s.id === skillId.value) || skills.value[0] || null);
+    const currentStock = computed(() => watch.value.find(w => w.code === code.value) || null);
+    const currentPlugin = computed(() => {
+      const sk = currentSkill.value;
+      return sk ? plugins.value.find(p => p.id === sk.plugin_id) : null;
+    });
+
+    function scrollBottom() {
+      nextTick(() => { const el = chatScroll.value; if (el) el.scrollTop = el.scrollHeight; });
+    }
+    async function loadPlugins() {
+      const d = await api.plugins();
+      plugins.value = d.plugins || []; skills.value = d.skills || [];
+      if (skills.value.length && !skills.value.find(s => s.id === skillId.value)) skillId.value = skills.value[0].id;
+    }
+    async function loadWatch() {
+      const d = await api.watchlist();
+      watch.value = d.items || [];
+      if (!code.value || !watch.value.find(w => w.code === code.value)) {
+        let saved = '';
+        try { saved = JSON.parse(localStorage.getItem(savedKey) || '{}').code || ''; } catch (e) {}
+        const real = watch.value.find(w => w.code === saved) || watch.value.find(w => !String(w.name).startsWith('演示')) || watch.value[0];
+        code.value = real ? real.code : '';
+      }
+    }
+    async function loadHistory() {
+      if (!code.value || !skillId.value) { messages.value = []; return; }
+      loading.value = true;
+      try {
+        const d = await api.chatHistory(code.value, skillId.value);
+        messages.value = d.messages || []; error.value = ''; scrollBottom();
+      } catch (e) { messages.value = []; error.value = e.message; }
+      finally { loading.value = false; }
+    }
+    function saveState() { try { localStorage.setItem(savedKey, JSON.stringify({ code: code.value, skill: skillId.value })); } catch (e) {} }
+    async function chooseSkill(id) { if (sending.value) return; skillId.value = id; error.value = ''; notice.value = ''; saveState(); await loadHistory(); }
+    async function chooseStock() { if (sending.value) return; error.value = ''; notice.value = ''; saveState(); await loadHistory(); }
+    async function refreshAll() {
+      error.value = '';
+      try {
+        await loadPlugins(); await loadWatch();
+        if (skills.value.length && !skills.value.find(s => s.id === skillId.value)) skillId.value = skills.value[0].id;
+        await loadHistory();
+      } catch (e) { error.value = e.message; }
+    }
+    async function togglePlugin(p) {
+      if (sending.value) return;
+      try {
+        notice.value = ''; const d = await api.togglePlugin(p.id, !p.enabled);
+        plugins.value = d.plugins || []; skills.value = d.skills || [];
+        if (!skills.value.find(s => s.id === skillId.value)) skillId.value = skills.value.length ? skills.value[0].id : '';
+        notice.value = p.name + (p.enabled ? ' 已停用' : ' 已启用'); saveState(); await loadHistory();
+      } catch (e) { error.value = e.message; }
+    }
+    async function send(text) {
+      const msg = String(text !== undefined ? text : input.value).trim();
+      if (!msg || sending.value) return;
+      if (!code.value) { error.value = '请先选择一只股票（自选列表为空时先去「自选总览」添加）。'; return; }
+      if (!skillId.value) { error.value = '没有可用的导师技能，请启用一个插件。'; return; }
+      error.value = ''; notice.value = ''; sending.value = true; input.value = '';
+      messages.value.push({ role: 'user', content: msg, created_at: '' }); scrollBottom();
+      try {
+        const r = await api.chatAsk(code.value, { message: msg, skill: skillId.value });
+        messages.value.push({ role: 'assistant', content: r.reply, created_at: '' });
+      } catch (e) {
+        error.value = e.message;
+        try { const d = await api.chatHistory(code.value, skillId.value); messages.value = d.messages || []; } catch (e2) {}
+      } finally { sending.value = false; scrollBottom(); }
+    }
+    async function clearChat() {
+      if (sending.value || !code.value) return;
+      if (!window.confirm('清空这只股票在当前导师下的对话记录？')) return;
+      try { await api.chatClear(code.value, skillId.value); messages.value = []; error.value = ''; notice.value = '已清空对话记录。'; }
+      catch (e) { error.value = e.message; }
+    }
+    function onKey(e) { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } }
+    onMounted(async () => {
+      try { const saved = JSON.parse(localStorage.getItem(savedKey) || '{}'); if (saved.skill) skillId.value = saved.skill; } catch (e) {}
+      await refreshAll();
+    });
+    return { plugins, skills, watch, code, skillId, messages, input, error, notice, loading, sending, chatScroll,
+             currentSkill, currentStock, currentPlugin, chooseSkill, chooseStock, togglePlugin, send, clearChat, onKey, loadHistory };
+  },
+  template: `
+  <div class="page-head">
+    <div>
+      <h1>AI 导师 · 对话</h1>
+      <p class="sub">选一位“导师技能”（可切换）→ 结合本地决策卡、知识库、资金流和 LightGBM 模型分，像老师一样回答“买/不买/观望”。历史对话保存在本地 SQLite。</p>
+    </div>
+    <div class="form-row">
+      <span class="hint">当前股票</span>
+      <select v-model="code" @change="chooseStock" :disabled="sending || !watch.length">
+        <option v-if="!watch.length" value="">（自选为空，请先添加自选）</option>
+        <option v-for="w in watch" :key="w.code" :value="w.code">{{ w.name }}（{{ w.code }}）</option>
+      </select>
+    </div>
+  </div>
+
+  <div v-if="error" class="banner error">{{ error }}</div>
+  <div v-if="notice" class="banner ok">{{ notice }}</div>
+
+  <div class="chat-layout">
+    <aside class="chat-side">
+      <div class="card side-card">
+        <div class="card-title">选择导师技能 <span class="hint">{{ skills.length }} 个可用</span></div>
+        <div v-if="!skills.length" class="kn-empty">没有启用的技能插件，在下方打开任意插件。</div>
+        <div v-for="s in skills" :key="s.id" class="skill-card" :class="{ active: s.id === skillId, disabled: sending }" @click="chooseSkill(s.id)">
+          <div class="skill-head"><span class="skill-icon">{{ s.icon || '🤖' }}</span><span class="skill-name">{{ s.name }}</span><span v-if="s.id === skillId" class="tag blue">使用中</span></div>
+          <div class="skill-desc">{{ s.description }}</div>
+          <div class="skill-tags"><span v-for="t in (s.tags || [])" :key="t" class="skill-tag">{{ t }}</span></div>
+        </div>
+        <div v-if="currentPlugin && currentPlugin.source" class="hint" style="margin-top: 8px">来源：<a :href="currentPlugin.source" target="_blank" rel="noopener">{{ currentPlugin.source }}</a> · {{ currentPlugin.license || '—' }}</div>
+      </div>
+
+      <div class="card side-card">
+        <div class="card-title">技能插件 <span class="hint">一切皆插件 · 可开关</span></div>
+        <div v-for="p in plugins" :key="p.id" class="plugin-row" :class="{ off: !p.enabled }">
+          <div class="plugin-main">
+            <div class="plugin-name"><span>{{ p.icon || '🧩' }}</span> {{ p.name }} <small class="muted">v{{ p.version }}</small></div>
+            <div class="plugin-desc">{{ p.description }}</div>
+            <div v-if="p.error" class="plugin-err">{{ p.error }}</div>
+          </div>
+          <button class="btn btn-sm" :class="p.enabled ? '' : 'btn-primary'" :disabled="sending" @click="togglePlugin(p)">{{ p.enabled ? '停用' : '启用' }}</button>
+        </div>
+        <div class="hint" style="margin-top: 8px">插件目录：<code>astock/plugins/&lt;插件名&gt;/</code>（plugin.json + plugin.py）；加新技能只需放一个文件夹，无需改现有代码。</div>
+      </div>
+    </aside>
+
+    <section class="card chat-card">
+      <div class="chat-head">
+        <div>
+          <div class="chat-title">{{ currentSkill ? currentSkill.icon + ' ' + currentSkill.name : 'AI 导师' }} <span class="tag blue">{{ currentStock ? currentStock.name + ' · ' + currentStock.code : '未选股票' }}</span></div>
+          <div class="hint">对话内容为 AI 生成，可能出错；请结合决策卡和知识库核对，不构成投资建议。</div>
+        </div>
+        <div class="form-row">
+          <button class="btn btn-sm" :disabled="loading" @click="loadHistory"><span v-if="loading" class="spinner"></span>刷新对话</button>
+          <button class="btn btn-sm btn-danger" :disabled="sending || !messages.length" @click="clearChat">清空对话</button>
+        </div>
+      </div>
+
+      <div ref="chatScroll" class="chat-scroll">
+        <div v-if="!messages.length && !sending" class="chat-empty">
+          <div class="chat-empty-icon">{{ currentSkill ? (currentSkill.icon || '🤖') : '🤖' }}</div>
+          <div class="chat-empty-title">{{ currentSkill ? currentSkill.name : 'AI 导师' }} 准备好了</div>
+          <div class="chat-empty-sub">{{ currentSkill ? currentSkill.description : '请选择一个导师技能' }}</div>
+          <div class="starter-grid" v-if="currentSkill && (currentSkill.starter_questions || []).length">
+            <button v-for="(q, i) in currentSkill.starter_questions" :key="i" class="starter-chip" :disabled="sending" @click="send(q)">{{ q }}</button>
+          </div>
+          <div class="hint" style="margin-top: 10px">可以直接打字问：比如“我 15 块买的，现在怎么办？” 导师会结合本地数据快照回答。</div>
+        </div>
+        <div v-for="(m, i) in messages" :key="i" class="chat-msg" :class="m.role">
+          <div class="chat-avatar">{{ m.role === 'user' ? '我' : (currentSkill && currentSkill.icon ? currentSkill.icon : 'AI') }}</div>
+          <div class="chat-bubble">
+            <div class="chat-role">{{ m.role === 'user' ? '我' : (currentSkill ? currentSkill.name : 'AI 导师') }}</div>
+            <div class="chat-text">{{ m.content }}</div>
+          </div>
+        </div>
+        <div v-if="sending" class="chat-msg assistant">
+          <div class="chat-avatar">{{ currentSkill && currentSkill.icon ? currentSkill.icon : 'AI' }}</div>
+          <div class="chat-bubble"><div class="chat-role">{{ currentSkill ? currentSkill.name : 'AI 导师' }}</div><div class="chat-text typing"><span class="dot"></span>正在翻本地数据、组织语言…（约 10~30 秒）</div></div>
+        </div>
+        <div v-if="loading && !messages.length" class="hint" style="text-align:center; padding: 10px">加载历史对话…</div>
+      </div>
+
+      <div class="chat-input-row">
+        <textarea v-model="input" rows="2" :disabled="sending" placeholder="问老师：现在能买吗？/ 帮我用几位大佬的视角看看 / 我持仓了该怎么办？（Enter 发送，Shift+Enter 换行）" @keydown="onKey"></textarea>
+        <button class="btn btn-primary" :disabled="sending || !input.trim()" @click="send()"><span v-if="sending" class="spinner"></span>{{ sending ? '思考中…' : '发送' }}</button>
+      </div>
+      <div class="chat-disclaimer">AI 导师会读取：最新决策卡（规则 + LLM）、本地知识库（财务/资金流/公告/新闻）、LightGBM 模型分与最近 12 条对话。历史记录只存在本地 <code>data/astock.db</code>，不会进入 Git。</div>
+    </section>
+  </div>`
+};
+
+/* ============================================================
  * v1.2.0：字体缩放 / Three.js 背景 / 滚动渐入
  * ============================================================ */
 const FONT_KEY = 'astock_font_scale';
@@ -1186,7 +1392,7 @@ function setupReveal() {
 }
 
 const App = {
-  components: { Watchlist, StockDetail, Paper, System },
+  components: { Watchlist, StockDetail, Paper, System, TeacherChat },
   setup() {
     const view = ref('watchlist');
     const meta = ref(null);
@@ -1240,6 +1446,7 @@ const App = {
     <nav class="nav">
       <button :class="{ active: view === 'watchlist' }" @click="go('watchlist')">自选总览</button>
       <button :class="{ active: view === 'paper' }" @click="go('paper')">模拟交易</button>
+      <button :class="{ active: view === 'teacher' }" @click="go('teacher')">AI 导师</button>
       <button :class="{ active: view === 'system' }" @click="go('system')">系统 / 日志</button>
     </nav>
     <div class="font-ctl" title="调节界面字号（自动记住；字体放大后布局自动换行/堆叠）">
@@ -1259,6 +1466,7 @@ const App = {
     <Watchlist v-if="view === 'watchlist'" @open="openStock" @updated="loadMeta" />
     <StockDetail v-else-if="view === 'detail' && selected" :code="selected" @back="go('watchlist')" @updated="loadMeta" />
     <Paper v-else-if="view === 'paper'" />
+    <TeacherChat v-else-if="view === 'teacher'" />
     <System v-else :meta="meta" @meta-updated="loadMeta" />
 
     <div class="footer-note">

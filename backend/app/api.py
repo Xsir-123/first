@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib.util
+import json
 import math
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from . import chat as chat_mod
 from . import paper as paper_mod
 from . import providers as prov
 from .config import (APP_NAME, BENCHMARK_CODE, BENCHMARK_NAME, ROOT_DIR, RULE_VERSION, VERSION,
-                     clear_llm_api_key, get_llm_config, llm_public_config, save_llm_config)
+                     clear_llm_api_key, get_data_dir, get_llm_config, llm_public_config, save_llm_config)
 from .db import db_conn, now_str
 from .decision import generate_decision_card, get_latest_card, load_indicator_frame
 from .indicators import compute_indicators, latest_features
 from .jobs import run_daily
 from .knowledge import get_knowledge
 from .paper import PaperError
+from .plugins import manager as plugin_manager
 from .providers import normalize_code
 
 router = APIRouter()
@@ -69,6 +73,15 @@ class ApplySignalIn(BaseModel):
     trade_date: Optional[str] = None
 
 
+class ChatIn(BaseModel):
+    message: str
+    skill: str = "uzi-skill"
+
+
+class PluginToggleIn(BaseModel):
+    enabled: bool
+
+
 # ---------------------------------------------------------------------------
 # 工具
 # ---------------------------------------------------------------------------
@@ -90,6 +103,33 @@ def _safe_code(raw: str) -> str:
         return normalize_code(raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _ml_meta() -> Optional[dict]:
+    p = Path(get_data_dir()) / "models" / "lgbm_meta.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+    except Exception:
+        return None
+
+
+def _ml_view(code: str) -> Optional[dict]:
+    with db_conn() as conn:
+        r = conn.execute(
+            "SELECT * FROM ml_score WHERE code=? ORDER BY trade_date DESC, created_at DESC LIMIT 1", (code,)).fetchone()
+    if r is None:
+        return None
+    out = {k: r[k] for k in r.keys()}
+    meta = _ml_meta() or {}
+    tm = meta.get("test_metrics") or {}
+    bt = tm.get("backtest_20d_rebalance") or {}
+    rank_ic = tm.get("rank_ic_mean")
+    out["model_test_rank_ic"] = _clean(rank_ic, 4)
+    out["model_test_icir"] = _clean(tm.get("icir"), 4)
+    out["model_test_periods"] = bt.get("periods")
+    out["model_test_excess"] = _clean(bt.get("mean_period_excess"), 4)
+    out["model_trust"] = "weak" if (rank_ic is None or rank_ic <= 0.01) else "ok"
+    return out
 
 
 def _card_view(card: Optional[dict], code: str = "") -> Optional[dict]:
@@ -172,6 +212,10 @@ def setup_demo():
 
 @router.get("/watchlist")
 def watchlist():
+    _meta = _ml_meta() or {}
+    _tm = _meta.get("test_metrics") or {}
+    _ric = _tm.get("rank_ic_mean")
+    ml_weak = (_ric is None) or (_ric <= 0.01)
     with db_conn() as conn:
         rows = conn.execute(
             "SELECT w.code, w.note, w.created_at, b.name FROM watchlist w "
@@ -203,6 +247,14 @@ def watchlist():
                             final_confidence=c.get("final_confidence"), llm_status=c.get("llm_status"),
                             llm_action=c.get("llm_action"),
                             main_risk=(c.get("risks") or [""])[0] if c.get("risks") else "")
+            ml = conn.execute(
+                "SELECT score, rank, universe, percentile, trade_date, model_version FROM ml_score WHERE code=? "
+                "ORDER BY trade_date DESC, created_at DESC LIMIT 1", (code,)).fetchone()
+            if ml is not None:
+                item.update(ml_score=_clean(ml["score"], 4), ml_rank=ml["rank"], ml_universe=ml["universe"],
+                            ml_percentile=_clean(ml["percentile"], 1), ml_trade_date=ml["trade_date"],
+                            ml_model_version=ml["model_version"], ml_weak=ml_weak,
+                            ml_test_rank_ic=_clean(_ric, 4))
             out.append(item)
     return {"items": out, "count": len(out)}
 
@@ -301,6 +353,7 @@ def stock_detail(code: str):
         "valuation": val,
         "benchmark": bench,
         "llm_configured": bool(get_llm_config().get("api_key")),
+        "ml": _ml_view(c),
     }
 
 
@@ -433,3 +486,92 @@ def paper_delete(account_id: int):
         conn.execute("DELETE FROM paper_order WHERE account_id=?", (account_id,))
         conn.execute("DELETE FROM paper_account WHERE id=?", (account_id,))
     return {"deleted": account_id, "name": acc["name"]}
+
+
+# ---------------------------------------------------------------------------
+# 插件 / AI 导师对话 / LightGBM 模型
+# ---------------------------------------------------------------------------
+
+@router.get("/plugins")
+def list_plugins():
+    return {"plugins": plugin_manager.list_plugins(), "skills": plugin_manager.list_skills()}
+
+
+@router.post("/plugins/{plugin_id}/toggle")
+def toggle_plugin(plugin_id: str, body: PluginToggleIn):
+    try:
+        plugins = plugin_manager.set_enabled(plugin_id, body.enabled)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"插件不存在：{plugin_id}")
+    return {"plugins": plugins, "skills": plugin_manager.list_skills()}
+
+
+@router.get("/chat/{code}/history")
+def chat_history(code: str, skill: str = "uzi-skill"):
+    c = _safe_code(code)
+    skill_obj = plugin_manager.get_skill(skill)
+    if skill_obj is None:
+        raise HTTPException(status_code=404, detail=f"技能不存在或已停用：{skill}")
+    return {"code": c, "skill": {"id": skill_obj["id"], "name": skill_obj["name"], "icon": skill_obj.get("icon", ""),
+                                  "starter_questions": skill_obj.get("starter_questions", [])},
+            "messages": chat_mod.get_history(c, skill)}
+
+
+@router.post("/chat/{code}")
+def chat_ask(code: str, body: ChatIn):
+    c = _safe_code(code)
+    try:
+        return chat_mod.ask(c, body.message, body.skill)
+    except chat_mod.ChatError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.delete("/chat/{code}")
+def chat_clear(code: str, skill: str = "uzi-skill"):
+    c = _safe_code(code)
+    return {"cleared": chat_mod.clear_history(c, skill), "code": c, "skill": skill}
+
+
+@router.get("/ml/model")
+def ml_model_info():
+    meta_path = Path(get_data_dir()) / "models" / "lgbm_meta.json"
+    if not meta_path.exists():
+        return {"available": False, "message": "尚未训练模型，请运行 python scripts/ml_train.py"}
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"available": False, "message": f"模型元数据读取失败：{exc}"}
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT s.code, b.name, s.trade_date, s.model_version, s.score, s.predicted_return, s.rank, s.universe, s.percentile "
+            "FROM ml_score s LEFT JOIN stock_basic b ON b.code=s.code WHERE s.model_version=? "
+            "ORDER BY s.rank LIMIT 20", (meta.get("model_version"),)).fetchall()
+    return {"available": True, "meta": meta, "top20": [dict(r) for r in rows]}
+
+
+@router.get("/ml/scores")
+def ml_scores(codes: str = ""):
+    code_list = []
+    if codes.strip():
+        for raw in codes.split(","):
+            if raw.strip():
+                try:
+                    code_list.append(normalize_code(raw.strip()))
+                except ValueError:
+                    continue
+    with db_conn() as conn:
+        if code_list:
+            ph = ",".join("?" for _ in code_list)
+            rows = conn.execute(
+                f"SELECT s.*, b.name FROM ml_score s LEFT JOIN stock_basic b ON b.code=s.code WHERE s.code IN ({ph}) "
+                "ORDER BY s.trade_date DESC, s.created_at DESC", code_list).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT s.*, b.name FROM ml_score s LEFT JOIN stock_basic b ON b.code=s.code "
+                "WHERE s.created_at = (SELECT MAX(created_at) FROM ml_score) ORDER BY s.rank").fetchall()
+    seen = set(); out = []
+    for r in rows:
+        if r["code"] in seen:
+            continue
+        seen.add(r["code"]); out.append(dict(r))
+    return {"items": out, "count": len(out)}

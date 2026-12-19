@@ -8,3 +8,4 @@ akshare>=1.16
 baostock>=0.8.9
 python-dotenv>=1.0
 pytest>=8.0
+lightgbm>=4.0

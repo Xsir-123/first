@@ -150,6 +150,41 @@ CREATE TABLE IF NOT EXISTS money_flow (
     PRIMARY KEY (code, trade_date)
 );
 
+CREATE TABLE IF NOT EXISTS ml_daily (
+    code TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    open REAL, high REAL, low REAL, close REAL, preclose REAL,
+    volume REAL, amount REAL,
+    turn REAL, pct_chg REAL,
+    pe_ttm REAL, pb_mrq REAL, ps_ttm REAL, pcf_ttm REAL,
+    is_st INTEGER DEFAULT 0, tradestatus INTEGER DEFAULT 1,
+    PRIMARY KEY (code, trade_date)
+);
+
+CREATE TABLE IF NOT EXISTS ml_score (
+    code TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    score REAL,
+    predicted_return REAL,
+    rank INTEGER,
+    universe INTEGER,
+    percentile REAL,
+    created_at TEXT,
+    PRIMARY KEY (code, trade_date, model_version)
+);
+CREATE INDEX IF NOT EXISTS idx_ml_score_date ON ml_score(trade_date, model_version);
+
+CREATE TABLE IF NOT EXISTS chat_message (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL DEFAULT '',
+    skill_id TEXT NOT NULL DEFAULT 'uzi-skill',
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_chat_code_skill ON chat_message(code, skill_id, id);
+
 CREATE TABLE IF NOT EXISTS paper_account (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
