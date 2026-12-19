@@ -161,6 +161,29 @@ CREATE TABLE IF NOT EXISTS ml_daily (
     PRIMARY KEY (code, trade_date)
 );
 
+CREATE TABLE IF NOT EXISTS ml_valuation (
+    code TEXT NOT NULL, trade_date TEXT NOT NULL,
+    board_name TEXT DEFAULT '', close REAL,
+    total_mv REAL, float_mv REAL,
+    pe_ttm REAL, pb_mrq REAL, pcf_ttm REAL, ps_ttm REAL, peg REAL,
+    total_shares REAL, free_shares REAL,
+    PRIMARY KEY (code, trade_date)
+);
+
+CREATE TABLE IF NOT EXISTS ml_moneyflow (
+    code TEXT NOT NULL, trade_date TEXT NOT NULL,
+    r0_net REAL, r0_ratio REAL, netamount REAL, ratioamount REAL, r0x_ratio REAL,
+    PRIMARY KEY (code, trade_date)
+);
+
+CREATE TABLE IF NOT EXISTS ml_financial (
+    code TEXT NOT NULL, report_date TEXT NOT NULL, ann_date TEXT DEFAULT '',
+    revenue REAL, revenue_yoy REAL, net_profit REAL, net_profit_yoy REAL,
+    deducted_profit REAL, roe REAL, gross_margin REAL, net_margin REAL,
+    debt_ratio REAL, ocf REAL, eps REAL, current_ratio REAL, quick_ratio REAL,
+    PRIMARY KEY (code, report_date)
+);
+
 CREATE TABLE IF NOT EXISTS ml_score (
     code TEXT NOT NULL,
     trade_date TEXT NOT NULL,

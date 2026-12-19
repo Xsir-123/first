@@ -10,7 +10,7 @@ from typing import Optional
 from dotenv import load_dotenv
 
 APP_NAME = "自选股决策小工具"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 RULE_VERSION = "v1.0"
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
