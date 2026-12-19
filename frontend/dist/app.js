@@ -1,0 +1,854 @@
+/* 自选股决策小工具 · 前端（Vue 3 全局构建，免打包） */
+const { createApp, ref, onMounted, onBeforeUnmount, nextTick } = Vue;
+
+async function request(path, options = {}) {
+  const opts = { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } };
+  let res;
+  try {
+    res = await fetch(path, opts);
+  } catch (e) {
+    throw new Error('无法连接后端服务：' + e.message);
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = text; }
+  if (!res.ok) {
+    let msg = res.statusText;
+    if (data && data.detail) msg = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+    else if (data) msg = JSON.stringify(data);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+const api = {
+  meta: () => request('/api/meta'),
+  watchlist: () => request('/api/watchlist'),
+  addWatch: (code, note = '') => request('/api/watchlist', { method: 'POST', body: JSON.stringify({ code, note }) }),
+  removeWatch: (code) => request('/api/watchlist/' + encodeURIComponent(code), { method: 'DELETE' }),
+  detail: (code) => request('/api/stocks/' + encodeURIComponent(code) + '/detail'),
+  analyze: (code, body) => request('/api/stocks/' + encodeURIComponent(code) + '/analyze', { method: 'POST', body: JSON.stringify(body) }),
+  runJobs: (use_llm = true) => request('/api/jobs/run', { method: 'POST', body: JSON.stringify({ use_llm }) }),
+  logs: (limit = 30) => request('/api/jobs/logs?limit=' + limit),
+  getLlmSettings: () => request('/api/settings/llm'),
+  saveLlmSettings: (payload) => request('/api/settings/llm', { method: 'PUT', body: JSON.stringify(payload) }),
+  paperAccounts: () => request('/api/paper/accounts'),
+  createPaper: (name, initial_cash) => request('/api/paper/accounts', { method: 'POST', body: JSON.stringify({ name, initial_cash }) }),
+  paperDetail: (id) => request('/api/paper/accounts/' + id),
+  placeOrder: (id, payload) => request('/api/paper/accounts/' + id + '/orders', { method: 'POST', body: JSON.stringify(payload) }),
+  applySignal: (id, payload) => request('/api/paper/accounts/' + id + '/apply-signal', { method: 'POST', body: JSON.stringify(payload) }),
+  deletePaper: (id) => request('/api/paper/accounts/' + id, { method: 'DELETE' }),
+};
+
+/* ============================================================
+ * 自选总览
+ * ============================================================ */
+const Watchlist = {
+  emits: ['open', 'updated'],
+  setup(props, { emit }) {
+    const items = ref([]);
+    const loading = ref(false);
+    const error = ref('');
+    const message = ref('');
+    const busy = ref('');
+    const newCode = ref('');
+    const newNote = ref('');
+
+    async function load() {
+      loading.value = true;
+      try {
+        items.value = (await api.watchlist()).items;
+        error.value = '';
+      } catch (e) { error.value = e.message; } finally { loading.value = false; }
+    }
+    async function add() {
+      const code = newCode.value.trim();
+      if (!code) return;
+      busy.value = 'add'; error.value = ''; message.value = '';
+      try {
+        const r = await api.addWatch(code, newNote.value.trim());
+        message.value = r.code + ' ' + r.name + ' 已加入自选。点击「立即更新」拉取行情并生成决策卡。';
+        newCode.value = ''; newNote.value = '';
+        await load(); emit('updated');
+      } catch (e) { error.value = e.message; } finally { busy.value = ''; }
+    }
+    async function remove(code) {
+      if (!window.confirm('从自选中移除 ' + code + '？（历史决策卡和行情仍保留在本地库）')) return;
+      try { await api.removeWatch(code); await load(); emit('updated'); } catch (e) { error.value = e.message; }
+    }
+    async function runJobs() {
+      busy.value = 'jobs'; error.value = ''; message.value = '正在同步行情、计算指标、生成决策卡（如已配置 LLM 会逐只做综合分析，可能需要 1–3 分钟）…';
+      try {
+        const r = await api.runJobs(true);
+        if (r.ok) {
+          message.value = '更新完成：' + r.counts.ok + '/' + r.counts.total + ' 只成功生成决策卡（' + (r.llm_enabled ? 'LLM 已启用' : '未配置 LLM，仅规则结论') + '）。';
+        } else {
+          const details = (r.results || []).filter(x => !x.ok).map(x => x.code + ': ' + (x.error || (x.warnings || []).join('; '))).join(' | ');
+          error.value = (r.message || '部分股票更新失败') + (details ? '：' + details : '');
+          message.value = '';
+        }
+        await load(); emit('updated');
+      } catch (e) { error.value = e.message; message.value = ''; } finally { busy.value = ''; }
+    }
+    function actionClass(a) { return ['买入', '增持'].includes(a) ? 'buy' : (['卖出', '减持'].includes(a) ? 'sell' : 'neutral'); }
+    function dirClass(d) { return d === '偏多' ? 'buy' : (d === '偏空' ? 'sell' : 'neutral'); }
+    function pctClass(v) { return v > 0 ? 'up' : (v < 0 ? 'down' : 'muted'); }
+    function fmt(v, d = 2) { return v === null || v === undefined ? '—' : Number(v).toFixed(d); }
+    function fmtPct(v) { return v === null || v === undefined ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(2) + '%'; }
+    function llmText(it) {
+      if (!it.trade_date || it.total_score === null) return '未分析';
+      if (it.llm_status === 'ok') return '已分析（' + it.llm_action + '）';
+      if (it.llm_status === 'not_configured') return '未配置 LLM';
+      if (it.llm_status === 'error') return 'LLM 失败';
+      if (it.llm_status === 'skipped') return '仅规则';
+      if (it.llm_status === 'skipped_insufficient_data') return '数据不足';
+      return it.llm_status || '—';
+    }
+    onMounted(load);
+    return { items, loading, error, message, busy, newCode, newNote, add, remove, runJobs, actionClass, dirClass, pctClass, fmt, fmtPct, llmText, emit };
+  },
+  template: `
+  <div class="page-head">
+    <div>
+      <h1>自选总览</h1>
+      <p class="sub">自选股盘后决策卡：规则打分 + LLM 综合分析（配置 Key 后生效）→ 最终建议（买入 / 增持 / 持有 / 观望 / 减持 / 卖出）。</p>
+    </div>
+    <div class="form-row">
+      <button class="btn btn-primary" :disabled="busy === 'jobs'" @click="runJobs">
+        <span v-if="busy === 'jobs'" class="spinner"></span>{{ busy === 'jobs' ? '正在更新…' : '立即更新（拉行情 + 分析）' }}
+      </button>
+    </div>
+  </div>
+
+  <div v-if="error" class="banner error">{{ error }}</div>
+  <div v-if="message" class="banner ok">{{ message }}</div>
+
+  <div class="card">
+    <div class="card-title">我的自选 <span class="hint">点击一行查看 K 线图与完整决策卡</span></div>
+    <div class="form-row" style="margin-bottom: 12px">
+      <input v-model="newCode" type="text" placeholder="股票代码，如 600519" style="width: 180px" @keyup.enter="add" />
+      <input v-model="newNote" type="text" placeholder="备注（可选）" style="flex: 1; min-width: 140px" @keyup.enter="add" />
+      <button class="btn" :disabled="busy === 'add'" @click="add">加入自选</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>代码 / 名称</th><th style="text-align:right">现价</th><th style="text-align:right">涨跌幅</th>
+            <th style="text-align:right">综合分</th><th>规则倾向</th><th>最终建议</th><th>置信度</th><th>LLM 分析</th><th>主要风险</th><th></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="it in items" :key="it.code" class="clickable" @click="emit('open', it.code)">
+            <td class="code-cell">{{ it.code }}<small>{{ it.name }}<span v-if="it.note"> · {{ it.note }}</span></small></td>
+            <td class="mono" style="text-align:right">{{ fmt(it.price) }}</td>
+            <td class="mono" style="text-align:right" :class="pctClass(it.pct_chg)">{{ fmtPct(it.pct_chg) }}</td>
+            <td class="mono" style="text-align:right">{{ it.total_score === null ? '—' : fmt(it.total_score, 1) }}</td>
+            <td><span v-if="it.direction" class="tag" :class="dirClass(it.direction)">{{ it.direction }}</span><span v-else class="tag muted">未分析</span></td>
+            <td><span v-if="it.final_action" class="tag" :class="actionClass(it.final_action)">{{ it.final_action }}</span><span v-else class="tag muted">—</span></td>
+            <td>{{ it.llm_status === 'ok' ? (it.final_confidence || '—') : (it.confidence || '—') }}</td>
+            <td :class="it.llm_status === 'ok' ? '' : 'muted'">{{ llmText(it) }}</td>
+            <td class="muted" style="max-width: 220px; font-size: 12px">{{ it.main_risk || '—' }}</td>
+            <td><button class="btn btn-sm btn-danger" @click.stop="remove(it.code)">移除</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-if="!loading && items.length === 0" class="empty">
+      还没有自选股。输入代码加入，例如 600519、000001、300750。若暂无网络，可先运行 <code>python scripts/seed_demo.py</code> 用演示数据预览界面。
+    </div>
+    <div v-if="loading" class="empty">加载中…</div>
+  </div>`
+};
+
+/* ============================================================
+ * 个股详情
+ * ============================================================ */
+const StockDetail = {
+  props: { code: { type: String, required: true } },
+  emits: ['back', 'updated'],
+  setup(props, { emit }) {
+    const data = ref(null);
+    const loading = ref(true);
+    const error = ref('');
+    const message = ref('');
+    const busy = ref('');
+    const chartEl = ref(null);
+    let chart = null;
+
+    function resizeChart() { if (chart) chart.resize(); }
+
+    function renderChart() {
+      if (!chartEl.value || !data.value) return;
+      if (!chart) chart = echarts.init(chartEl.value);
+      const hist = data.value.history || [];
+      const dates = hist.map(r => r.trade_date);
+      const kline = hist.map(r => [r.open, r.close, r.low, r.high]);
+      const vol = hist.map(r => ({ value: r.volume, itemStyle: { color: r.close >= r.open ? '#f6465d' : '#0ecb81' } }));
+      const macd = hist.map(r => ({ value: r.macd, itemStyle: { color: (r.macd || 0) >= 0 ? '#f6465d' : '#0ecb81' } }));
+      const line = (key) => hist.map(r => r[key]);
+      const zoomStart = Math.max(0, 100 - (110 / Math.max(dates.length, 1)) * 100);
+      const option = {
+        backgroundColor: 'transparent', animation: false,
+        legend: { top: 0, left: 8, data: ['MA5', 'MA10', 'MA20', 'MA60'], textStyle: { color: '#8ea2c0', fontSize: 11 }, itemWidth: 14, itemHeight: 8 },
+        tooltip: { trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: '#4a6388' } }, backgroundColor: '#0f1728', borderColor: '#223250', textStyle: { color: '#e7eefb', fontSize: 12 } },
+        axisPointer: { link: [{ xAxisIndex: 'all' }] },
+        grid: [ { left: 58, right: 20, top: 32, height: '52%' }, { left: 58, right: 20, top: '64%', height: '12%' }, { left: 58, right: 20, top: '80%', height: '13%' } ],
+        xAxis: [
+          { type: 'category', gridIndex: 0, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#223250' } }, axisLabel: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
+          { type: 'category', gridIndex: 1, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#223250' } }, axisLabel: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
+          { type: 'category', gridIndex: 2, data: dates, boundaryGap: true, axisLine: { lineStyle: { color: '#223250' } }, axisLabel: { color: '#8ea2c0', fontSize: 10 }, axisTick: { show: false }, splitLine: { show: false } }
+        ],
+        yAxis: [
+          { scale: true, gridIndex: 0, splitNumber: 4, axisLabel: { color: '#8ea2c0', fontSize: 10 }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { lineStyle: { color: 'rgba(34,50,80,0.6)' } } },
+          { scale: true, gridIndex: 1, splitNumber: 2, axisLabel: { show: false }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
+          { scale: true, gridIndex: 2, splitNumber: 2, axisLabel: { show: false }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } }
+        ],
+        dataZoom: [ { type: 'inside', xAxisIndex: [0, 1, 2], start: zoomStart, end: 100 } ],
+        series: [
+          { name: 'K线', type: 'candlestick', xAxisIndex: 0, yAxisIndex: 0, data: kline, itemStyle: { color: '#f6465d', color0: '#0ecb81', borderColor: '#f6465d', borderColor0: '#0ecb81' } },
+          { name: 'MA5', type: 'line', xAxisIndex: 0, yAxisIndex: 0, data: line('ma5'), showSymbol: false, lineStyle: { width: 1.1, color: '#ffd166' } },
+          { name: 'MA10', type: 'line', xAxisIndex: 0, yAxisIndex: 0, data: line('ma10'), showSymbol: false, lineStyle: { width: 1.1, color: '#6fb7ff' } },
+          { name: 'MA20', type: 'line', xAxisIndex: 0, yAxisIndex: 0, data: line('ma20'), showSymbol: false, lineStyle: { width: 1.3, color: '#c58fff' } },
+          { name: 'MA60', type: 'line', xAxisIndex: 0, yAxisIndex: 0, data: line('ma60'), showSymbol: false, lineStyle: { width: 1.3, color: '#4ff0b7' } },
+          { name: '成交量', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: vol, barWidth: '62%' },
+          { name: 'MACD', type: 'bar', xAxisIndex: 2, yAxisIndex: 2, data: macd, barWidth: '62%' },
+          { name: 'DIF', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: line('dif'), showSymbol: false, lineStyle: { width: 1, color: '#ffd166' } },
+          { name: 'DEA', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: line('dea'), showSymbol: false, lineStyle: { width: 1, color: '#6fb7ff' } }
+        ]
+      };
+      chart.setOption(option, true);
+    }
+
+    async function load(showSpinner = true) {
+      if (showSpinner) loading.value = true;
+      try {
+        data.value = await api.detail(props.code);
+        error.value = '';
+        await nextTick(); renderChart();
+      } catch (e) { error.value = e.message; } finally { loading.value = false; }
+    }
+
+    async function analyze(useLlm) {
+      busy.value = useLlm ? 'llm' : 'rule';
+      error.value = ''; message.value = useLlm ? '正在刷新行情并调用 LLM 做综合分析（可能需要 10–30 秒）…' : '正在刷新行情并重新计算规则决策卡…';
+      try {
+        const c = await api.analyze(props.code, { use_llm: useLlm, refresh: true });
+        if (useLlm && c.llm_status === 'not_configured') {
+          message.value = '未配置 LLM API Key：已按规则重新生成决策卡。请到「系统 / 日志」页填写 Key 后再试含 LLM 的分析。';
+        } else if (useLlm && c.llm_status === 'error') {
+          message.value = 'LLM 调用失败，已回退为规则结论：' + (c.llm_error || '未知错误');
+        } else if (useLlm && c.llm_status === 'ok') {
+          message.value = '分析完成：规则「' + c.direction + '」+ LLM「' + c.llm_action + '」→ 最终建议「' + c.final_action + '」';
+        } else {
+          message.value = '分析完成：' + c.direction + ' ' + c.total_score + ' 分 → 建议「' + c.final_action + '」（仅规则）';
+        }
+        await load(false); emit('updated');
+      } catch (e) { error.value = e.message; message.value = ''; } finally { busy.value = ''; }
+    }
+
+    function actionClass(a) { return ['买入', '增持'].includes(a) ? 'buy' : (['卖出', '减持'].includes(a) ? 'sell' : 'neutral'); }
+    function scoreClass(d) { return d === '偏多' ? 'bull' : (d === '偏空' ? 'bear' : 'neutral'); }
+    function pctClass(v) { return v > 0 ? 'up' : (v < 0 ? 'down' : 'muted'); }
+    function fmt(v, d = 2) { return v === null || v === undefined ? '—' : Number(v).toFixed(d); }
+    function fmtPct(v) { return v === null || v === undefined ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(2) + '%'; }
+    function fmtAmount(v) {
+      if (v === null || v === undefined) return '—';
+      if (Math.abs(v) >= 1e8) return (v / 1e8).toFixed(2) + ' 亿';
+      if (Math.abs(v) >= 1e4) return (v / 1e4).toFixed(2) + ' 万';
+      return String(v);
+    }
+    function llmSummary(card) {
+      if (!card) return '';
+      if (card.llm_status === 'not_configured') return '未配置 LLM：当前仅显示规则结论。到「系统 / 日志」页填入 API Key 后，重新点击「重新分析（含 LLM）」即可获得综合分析。';
+      if (card.llm_status === 'error') return 'LLM 调用失败，已回退规则结论：' + (card.llm_error || '');
+      if (card.llm_status === 'skipped_insufficient_data') return '数据不足 60 个交易日，暂不调用 LLM。';
+      return '本次仅使用规则分析（未调用 LLM）。';
+    }
+
+    onMounted(() => { window.addEventListener('resize', resizeChart); load(); });
+    onBeforeUnmount(() => { window.removeEventListener('resize', resizeChart); if (chart) { chart.dispose(); chart = null; } });
+    return { data, loading, error, message, busy, chartEl, load, analyze, actionClass, scoreClass, pctClass, fmt, fmtPct, fmtAmount, llmSummary, emit };
+  },
+  template: `
+  <div class="page-head">
+    <div>
+      <button class="btn btn-sm btn-ghost" @click="emit('back')">← 返回自选</button>
+      <h1 style="margin-top: 8px">{{ data && data.basic ? data.basic.name : code }} <span class="muted" style="font-weight: 400; font-size: 14px">{{ code }}</span></h1>
+      <p v-if="data" class="sub">
+        <span>{{ data.basic.industry || '行业未知' }}</span> ·
+        <span>最新价 <b class="mono" :class="pctClass(data.quote.pct_chg)">{{ fmt(data.quote.close) }}</b></span> ·
+        <span class="mono" :class="pctClass(data.quote.pct_chg)">{{ fmtPct(data.quote.pct_chg) }}</span> ·
+        <span>数据日期 {{ data.quote.trade_date }}</span>
+        <span v-if="data.benchmark"> · 沪深300 <span class="mono" :class="pctClass(data.benchmark.pct_chg)">{{ fmt(data.benchmark.close) }} {{ fmtPct(data.benchmark.pct_chg) }}</span></span>
+      </p>
+    </div>
+    <div class="form-row">
+      <button class="btn btn-primary" :disabled="!!busy" @click="analyze(true)"><span v-if="busy === 'llm'" class="spinner"></span>{{ busy === 'llm' ? 'LLM 分析中…' : '重新分析（含 LLM）' }}</button>
+      <button class="btn" :disabled="!!busy" @click="analyze(false)"><span v-if="busy === 'rule'" class="spinner"></span>{{ busy === 'rule' ? '计算中…' : '仅规则分析' }}</button>
+    </div>
+  </div>
+
+  <div v-if="error" class="banner error">{{ error }}</div>
+  <div v-if="message" class="banner ok">{{ message }}</div>
+  <div v-if="loading && !data" class="card empty">加载中…</div>
+
+  <template v-else-if="data">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title">K 线走势 <span class="hint">前复权 · 最近 {{ data.history.length }} 个交易日 · 滚轮/拖动缩放</span></div>
+        <div ref="chartEl" class="chart"></div>
+      </div>
+
+      <div>
+        <div class="card" v-if="data.card">
+          <div class="card-title">决策卡 <span class="hint">{{ data.card.data_as_of }} · 规则 {{ data.card.rule_version }}</span></div>
+          <div class="score-row">
+            <div class="score-circle" :class="scoreClass(data.card.direction)">{{ data.card.total_score === null ? '—' : Number(data.card.total_score).toFixed(0) }}</div>
+            <div>
+              <div class="action-big" :class="actionClass(data.card.final_action)">{{ data.card.final_action }}</div>
+              <div class="hint">最终建议 · 置信度 {{ data.card.final_confidence }}</div>
+              <div class="hint">规则倾向：{{ data.card.direction }} <span v-if="data.card.total_score !== null">（{{ data.card.total_score }} 分 / 置信度 {{ data.card.confidence }}）</span></div>
+            </div>
+          </div>
+
+          <div style="margin-top: 12px">
+            <div v-for="(v, k) in (data.card.sub_scores || {})" :key="k" class="sub-score">
+              <span class="lbl">{{ k }}</span>
+              <div class="bar"><div class="fill" :style="{ width: Math.max(0, Math.min(100, v)) + '%' }"></div></div>
+              <span class="val mono">{{ Number(v).toFixed(0) }}</span>
+            </div>
+          </div>
+
+          <div style="margin-top: 12px" class="banner">{{ data.card.fusion_note || '' }}</div>
+
+          <div style="margin-top: 12px">
+            <div style="font-weight: 650; margin-bottom: 6px">LLM 综合分析
+              <span v-if="data.card.llm_status === 'ok'" class="tag blue" style="margin-left: 6px">{{ data.card.llm_action }} · {{ data.card.llm_confidence }}</span>
+              <span v-else class="tag muted" style="margin-left: 6px">{{ data.card.llm_status }}</span>
+            </div>
+            <template v-if="data.card.llm_status === 'ok'">
+              <div class="hint" style="margin-bottom: 6px">模型：{{ data.card.llm_model || '—' }}</div>
+              <p style="margin-bottom: 8px">{{ data.card.llm_summary }}</p>
+              <div v-if="(data.card.llm_reasons || []).length" style="margin-bottom: 6px">
+                <div class="hint" style="margin-bottom: 2px">支持理由</div>
+                <ul class="list plus"><li v-for="(r, i) in data.card.llm_reasons" :key="i">{{ r }}</li></ul>
+              </div>
+              <div v-if="(data.card.llm_risks || []).length">
+                <div class="hint" style="margin-bottom: 2px">风险提示</div>
+                <ul class="list minus"><li v-for="(r, i) in data.card.llm_risks" :key="i">{{ r }}</li></ul>
+              </div>
+            </template>
+            <div v-else class="hint">{{ llmSummary(data.card) }}</div>
+          </div>
+
+          <hr />
+
+          <div class="grid-2col">
+            <div>
+              <div class="hint" style="margin-bottom: 4px">规则：看多理由</div>
+              <ul v-if="(data.card.reasons || []).length" class="list plus"><li v-for="(r, i) in data.card.reasons" :key="i">{{ r }}</li></ul>
+              <div v-else class="hint">暂无明确看多信号</div>
+            </div>
+            <div>
+              <div class="hint" style="margin-bottom: 4px">规则：看空理由 / 风险</div>
+              <ul v-if="(data.card.risks || []).length" class="list minus"><li v-for="(r, i) in data.card.risks" :key="i">{{ r }}</li></ul>
+              <div v-else class="hint">暂无明确看空信号</div>
+            </div>
+          </div>
+
+          <div style="margin-top: 12px">
+            <div class="hint" style="margin-bottom: 4px">关键价位（前复权）</div>
+            <div class="form-row">
+              <span class="tag sell">支撑 {{ fmt(data.card.key_levels.support) }}</span>
+              <span class="tag buy">压力 {{ fmt(data.card.key_levels.resistance) }}</span>
+              <span class="tag muted">MA20 {{ fmt(data.card.key_levels.ma20) }}</span>
+              <span class="tag muted">MA60 {{ fmt(data.card.key_levels.ma60) }}</span>
+              <span class="tag muted">60日高 {{ fmt(data.card.key_levels.high60) }}</span>
+              <span class="tag muted">60日低 {{ fmt(data.card.key_levels.low60) }}</span>
+            </div>
+          </div>
+
+          <div style="margin-top: 12px">
+            <div class="kv"><span class="k">操作建议</span><span>{{ data.card.action_hint }}</span></div>
+            <div class="kv"><span class="k">失效条件</span><span>{{ data.card.invalidate_if }}</span></div>
+            <div class="kv"><span class="k">规则版本</span><span>{{ data.card.rule_version }} · 生成于 {{ data.card.created_at }}</span></div>
+          </div>
+        </div>
+
+        <div class="card" v-else>
+          <div class="card-title">决策卡</div>
+          <div class="empty">该股票还没有决策卡。<br />点击右上角「重新分析（含 LLM）」或「仅规则分析」生成。</div>
+        </div>
+
+        <div class="card" v-if="data.valuation || data.benchmark">
+          <div class="card-title">辅助数据</div>
+          <div v-if="data.valuation" class="kv"><span class="k">估值</span><span>PE(TTM) {{ fmt(data.valuation.pe_ttm) }}（近一年 {{ fmt(data.valuation.pe_percentile, 0) }}% 分位） · PB {{ fmt(data.valuation.pb) }}（近一年 {{ fmt(data.valuation.pb_percentile, 0) }}% 分位）</span></div>
+          <div v-if="data.benchmark" class="kv"><span class="k">市场环境</span><span>沪深300 {{ fmt(data.benchmark.close) }}（{{ fmtPct(data.benchmark.pct_chg) }}）</span></div>
+          <div v-if="data.quote" class="kv"><span class="k">当日行情</span><span>开 {{ fmt(data.quote.open) }} 高 {{ fmt(data.quote.high) }} 低 {{ fmt(data.quote.low) }} 收 {{ fmt(data.quote.close) }} · 换手 {{ fmt(data.quote.turnover_rate) }}% · 成交额 {{ fmtAmount(data.quote.amount) }}</span></div>
+        </div>
+      </div>
+    </div>
+  </template>`
+};
+
+/* ============================================================
+ * 模拟交易
+ * ============================================================ */
+const Paper = {
+  setup() {
+    const accounts = ref([]);
+    const activeId = ref(null);
+    const detail = ref(null);
+    const loading = ref(false);
+    const error = ref('');
+    const message = ref('');
+    const busy = ref('');
+    const equityEl = ref(null);
+    let chart = null;
+
+    const createForm = ref({ name: '', initial_cash: 100000 });
+    const orderForm = ref({ code: '', side: 'BUY', qty: 100, trade_date: '', note: '' });
+    const signalCode = ref('');
+    const ratio = ref(0.2);
+
+    function resizeChart() { if (chart) chart.resize(); }
+
+    function renderChart() {
+      if (!equityEl.value) return;
+      const eq = (detail.value && detail.value.equity) || [];
+      if (!chart) chart = echarts.init(equityEl.value);
+      const dates = eq.map(p => p.date);
+      const option = {
+        backgroundColor: 'transparent', animation: false,
+        tooltip: { trigger: 'axis', backgroundColor: '#0f1728', borderColor: '#223250', textStyle: { color: '#e7eefb', fontSize: 12 } },
+        legend: { top: 0, textStyle: { color: '#8ea2c0', fontSize: 11 }, data: ['模拟账户净值', '沪深300（同起点）'] },
+        grid: { left: 64, right: 22, top: 34, bottom: 38 },
+        xAxis: { type: 'category', data: dates, boundaryGap: false, axisLine: { lineStyle: { color: '#223250' } }, axisLabel: { color: '#8ea2c0', fontSize: 10 }, axisTick: { show: false } },
+        yAxis: { type: 'value', scale: true, axisLabel: { color: '#8ea2c0', fontSize: 10, formatter: v => Number(v).toFixed(0) }, splitLine: { lineStyle: { color: 'rgba(34,50,80,0.6)' } }, axisLine: { show: false }, axisTick: { show: false } },
+        series: [
+          { name: '模拟账户净值', type: 'line', data: eq.map(p => p.equity), showSymbol: false, smooth: false, lineStyle: { width: 2, color: '#4f8cff' }, areaStyle: { color: 'rgba(79,140,255,0.10)' } },
+          { name: '沪深300（同起点）', type: 'line', data: eq.map(p => p.benchmark), showSymbol: false, smooth: false, connectNulls: true, lineStyle: { width: 1.4, color: '#8ea2c0', type: 'dashed' } }
+        ]
+      };
+      chart.setOption(option, true);
+    }
+
+    async function loadAccounts(keepActive = true) {
+      try {
+        accounts.value = (await api.paperAccounts()).items;
+        if (!keepActive || !accounts.value.find(a => a.id === activeId.value)) {
+          activeId.value = accounts.value.length ? accounts.value[0].id : null;
+        }
+        if (activeId.value) await loadDetail(); else detail.value = null;
+        error.value = '';
+      } catch (e) { error.value = e.message; }
+    }
+    async function loadDetail() {
+      if (!activeId.value) { detail.value = null; return; }
+      loading.value = true;
+      try {
+        detail.value = await api.paperDetail(activeId.value);
+        error.value = '';
+        await nextTick(); renderChart();
+      } catch (e) { error.value = e.message; } finally { loading.value = false; }
+    }
+    function selectAccount() { loadDetail(); }
+    async function createAccount() {
+      const name = (createForm.value.name || '').trim();
+      if (!name) { error.value = '请输入账户名称'; return; }
+      busy.value = 'create'; error.value = ''; message.value = '';
+      try {
+        const d = await api.createPaper(name, Number(createForm.value.initial_cash));
+        activeId.value = d.account.id;
+        createForm.value.name = '';
+        message.value = '已创建模拟账户「' + d.account.name + '」，初始资金 ' + Number(d.account.initial_cash).toFixed(2) + ' 元';
+        await loadAccounts();
+      } catch (e) { error.value = e.message; } finally { busy.value = ''; }
+    }
+    async function deleteAccount() {
+      if (!activeId.value) return;
+      const a = accounts.value.find(x => x.id === activeId.value);
+      if (!window.confirm('删除模拟账户「' + (a ? a.name : activeId.value) + '」及其全部委托记录？')) return;
+      try {
+        await api.deletePaper(activeId.value);
+        activeId.value = null;
+        message.value = '模拟账户已删除';
+        await loadAccounts(false);
+      } catch (e) { error.value = e.message; }
+    }
+    async function placeOrder() {
+      if (!activeId.value) { error.value = '请先创建/选择模拟账户'; return; }
+      const f = orderForm.value;
+      busy.value = 'order'; error.value = ''; message.value = '';
+      try {
+        const payload = { code: f.code.trim(), side: f.side, qty: Number(f.qty), note: f.note || '' };
+        if (f.trade_date) payload.trade_date = f.trade_date;
+        const r = await api.placeOrder(activeId.value, payload);
+        message.value = r.message + (r.order && r.order.fee ? '，费用 ' + Number(r.order.fee).toFixed(2) + ' 元' : '');
+        await loadAccounts();
+      } catch (e) { error.value = e.message; } finally { busy.value = ''; }
+    }
+    async function applySignal() {
+      if (!activeId.value) { error.value = '请先创建/选择模拟账户'; return; }
+      const code = (signalCode.value || orderForm.value.code || '').trim();
+      if (!code) { error.value = '请输入要跟随决策卡交易的股票代码'; return; }
+      busy.value = 'signal'; error.value = ''; message.value = '';
+      try {
+        const r = await api.applySignal(activeId.value, { code, ratio: Number(ratio.value) });
+        message.value = r.message + (r.order && r.order.fee ? '，费用 ' + Number(r.order.fee).toFixed(2) + ' 元' : '');
+        if (r.order) signalCode.value = '';
+        await loadAccounts();
+      } catch (e) { error.value = e.message; } finally { busy.value = ''; }
+    }
+    function fmt(v, d = 2) { return v === null || v === undefined ? '—' : Number(v).toFixed(d); }
+    function fmtPct(v) { return v === null || v === undefined ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(2) + '%'; }
+    function pnlClass(v) { return v > 0 ? 'up' : (v < 0 ? 'down' : 'muted'); }
+
+    onMounted(async () => { window.addEventListener('resize', resizeChart); await loadAccounts(false); });
+    onBeforeUnmount(() => { window.removeEventListener('resize', resizeChart); if (chart) { chart.dispose(); chart = null; } });
+    return { accounts, activeId, detail, loading, error, message, busy, equityEl, createForm, orderForm, signalCode, ratio, selectAccount, createAccount, deleteAccount, placeOrder, applySignal, fmt, fmtPct, pnlClass };
+  },
+  template: `
+  <div class="page-head">
+    <div>
+      <h1>模拟交易</h1>
+      <p class="sub">同花顺式模拟炒股简化版：初始资金 → 按交易日收盘价成交 → T+1 限制 → 佣金/印花税/过户费 → 每日按市值计算净值与收益。仅模拟，不接实盘。</p>
+    </div>
+    <div class="form-row" v-if="accounts.length">
+      <select v-model="activeId" @change="selectAccount">
+        <option v-for="a in accounts" :key="a.id" :value="a.id">{{ a.name }}（{{ fmt(a.total_asset) }} 元）</option>
+      </select>
+      <button class="btn btn-sm btn-danger" @click="deleteAccount">删除账户</button>
+    </div>
+  </div>
+
+  <div v-if="error" class="banner error">{{ error }}</div>
+  <div v-if="message" class="banner ok">{{ message }}</div>
+
+  <div v-if="accounts.length === 0" class="card">
+    <div class="card-title">创建你的第一个模拟账户</div>
+    <div class="form-row">
+      <input v-model="createForm.name" type="text" placeholder="账户名称，如 我的模拟盘" style="width: 220px" />
+      <input v-model.number="createForm.initial_cash" type="number" min="1000" step="1000" placeholder="初始资金" style="width: 160px" />
+      <span class="hint">元（至少 1000）</span>
+      <button class="btn btn-primary" :disabled="busy === 'create'" @click="createAccount">创建账户</button>
+    </div>
+  </div>
+
+  <template v-else-if="detail">
+    <div class="card">
+      <div class="card-title">账户概览 <span class="hint">{{ detail.account.name }} · 初始资金 {{ fmt(detail.account.initial_cash) }} 元 · 创建于 {{ detail.account.created_at }}</span></div>
+      <div class="metrics">
+        <div class="metric"><div class="l">总资产</div><div class="v mono">{{ fmt(detail.account.total_asset) }}</div></div>
+        <div class="metric"><div class="l">可用资金</div><div class="v mono">{{ fmt(detail.account.cash) }}</div></div>
+        <div class="metric"><div class="l">持仓市值</div><div class="v mono">{{ fmt(detail.account.market_value) }}</div></div>
+        <div class="metric"><div class="l">总收益率</div><div class="v mono" :class="pnlClass(detail.account.total_return_pct)">{{ fmtPct(detail.account.total_return_pct) }}</div></div>
+        <div class="metric"><div class="l">已实现盈亏</div><div class="v mono" :class="pnlClass(detail.metrics.realized_pnl)">{{ fmt(detail.metrics.realized_pnl) }}</div></div>
+        <div class="metric"><div class="l">浮动盈亏</div><div class="v mono" :class="pnlClass(detail.metrics.unrealized_pnl)">{{ fmt(detail.metrics.unrealized_pnl) }}</div></div>
+        <div class="metric"><div class="l">最大回撤</div><div class="v mono down">{{ fmt(detail.metrics.max_drawdown_pct) }}%</div></div>
+        <div class="metric"><div class="l">沪深300 同期</div><div class="v mono" :class="pnlClass(detail.metrics.benchmark_return_pct)">{{ detail.metrics.benchmark_return_pct === null ? '—' : fmtPct(detail.metrics.benchmark_return_pct) }}</div></div>
+      </div>
+    </div>
+
+    <div class="grid-2 mt14">
+      <div>
+        <div class="card">
+          <div class="card-title">持仓 <span class="hint">{{ detail.positions.length }} 只</span></div>
+          <div class="table-wrap" v-if="detail.positions.length">
+            <table>
+              <thead><tr><th>股票</th><th style="text-align:right">持仓</th><th style="text-align:right">可卖</th><th style="text-align:right">成本</th><th style="text-align:right">现价</th><th style="text-align:right">市值</th><th style="text-align:right">浮动盈亏</th><th style="text-align:right">盈亏%</th></tr></thead>
+              <tbody>
+                <tr v-for="p in detail.positions" :key="p.code">
+                  <td class="code-cell">{{ p.code }}<small>{{ p.name }}</small></td>
+                  <td class="mono" style="text-align:right">{{ p.qty }}</td>
+                  <td class="mono" style="text-align:right">{{ p.sellable }}</td>
+                  <td class="mono" style="text-align:right">{{ fmt(p.avg_cost) }}</td>
+                  <td class="mono" style="text-align:right">{{ fmt(p.price) }}<small v-if="p.price_date" class="muted" style="display:block">{{ p.price_date }}</small></td>
+                  <td class="mono" style="text-align:right">{{ fmt(p.market_value) }}</td>
+                  <td class="mono" style="text-align:right" :class="pnlClass(p.unrealized_pnl)">{{ fmt(p.unrealized_pnl) }}</td>
+                  <td class="mono" style="text-align:right" :class="pnlClass(p.pnl_pct)">{{ fmtPct(p.pnl_pct) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="empty">暂无持仓</div>
+        </div>
+        <div class="card">
+          <div class="card-title">净值曲线 <span class="hint">账户总资产 vs 沪深300（同起点）</span></div>
+          <div ref="equityEl" class="chart-sm"></div>
+          <div v-if="!detail.equity.length" class="empty">完成第一笔模拟交易后，这里会显示每日净值曲线。</div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <div class="card-title">手动模拟下单 <span class="hint">按所选交易日收盘价成交</span></div>
+          <div class="form-row" style="margin-bottom: 8px">
+            <input v-model="orderForm.code" type="text" placeholder="股票代码 如 600519" style="flex:1;min-width:130px" />
+            <select v-model="orderForm.side" style="width:96px"><option value="BUY">买入</option><option value="SELL">卖出</option></select>
+            <input v-model.number="orderForm.qty" type="number" min="100" step="100" style="width:110px" />
+            <span class="hint">股（100 的整数倍）</span>
+          </div>
+          <div class="form-row" style="margin-bottom: 8px">
+            <input v-model="orderForm.trade_date" type="text" placeholder="交易日期 YYYY-MM-DD（留空=最新交易日）" style="flex:1;min-width:200px" />
+            <input v-model="orderForm.note" type="text" placeholder="备注（可选）" style="flex:1;min-width:120px" />
+          </div>
+          <button class="btn btn-primary" :disabled="busy === 'order'" @click="placeOrder"><span v-if="busy === 'order'" class="spinner"></span>{{ busy === 'order' ? '提交中…' : '提交模拟委托' }}</button>
+          <div class="hint" style="margin-top: 8px">规则：T+1（当日买入不可卖）、买入须 100 股整数倍、停牌/非交易日无行情拒绝成交、无杠杆。</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">按最新决策卡建议模拟交易</div>
+          <div class="form-row" style="margin-bottom: 8px">
+            <input v-model="signalCode" type="text" placeholder="股票代码，如 600519" style="flex:1;min-width:130px" />
+            <select v-model.number="ratio" style="width:130px">
+              <option :value="0.1">10% 资金</option><option :value="0.2">20% 资金</option><option :value="0.5">50% 资金</option><option :value="1">全部资金</option>
+            </select>
+            <button class="btn btn-primary" :disabled="busy === 'signal'" @click="applySignal"><span v-if="busy === 'signal'" class="spinner"></span>跟随建议</button>
+          </div>
+          <div class="hint">读取该股票最新决策卡的最终建议：买入/增持 → 用可用资金的选定比例买入（向下取整到 100 股）；卖出 → 卖出全部可卖；减持 → 卖出一半可卖；持有/观望 → 不交易。若资金不足买入一手会提示；需先在「自选总览」对这只股票做过分析。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card mt14">
+      <div class="card-title">模拟委托记录 <span class="hint">共 {{ detail.orders.length }} 笔 · 费用含佣金（万2.5 最低5元）、过户费（0.001%）、印花税（卖出 0.05%）</span></div>
+      <div class="table-wrap" v-if="detail.orders.length">
+        <table>
+          <thead><tr><th>时间</th><th>股票</th><th>方向</th><th style="text-align:right">数量</th><th style="text-align:right">成交价</th><th style="text-align:right">金额</th><th style="text-align:right">费用</th><th>来源</th><th>备注</th></tr></thead>
+          <tbody>
+            <tr v-for="o in detail.orders" :key="o.id">
+              <td class="muted mono">{{ o.created_at }}</td>
+              <td class="code-cell">{{ o.code }}<small>{{ o.name }}</small></td>
+              <td><span class="tag" :class="o.side === 'BUY' ? 'buy' : 'sell'">{{ o.side === 'BUY' ? '买入' : '卖出' }}</span></td>
+              <td class="mono" style="text-align:right">{{ o.qty }}</td>
+              <td class="mono" style="text-align:right">{{ fmt(o.price) }}</td>
+              <td class="mono" style="text-align:right">{{ fmt(o.amount) }}</td>
+              <td class="mono" style="text-align:right">{{ fmt(o.fee) }}</td>
+              <td class="muted">{{ o.source === 'signal' ? '决策卡' : '手动' }}</td>
+              <td class="muted" style="font-size:12px">{{ o.note || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="empty">还没有模拟委托记录</div>
+    </div>
+
+    <div class="card mt14">
+      <div class="card-title">新建另一个模拟账户</div>
+      <div class="form-row">
+        <input v-model="createForm.name" type="text" placeholder="账户名称" style="width: 200px" />
+        <input v-model.number="createForm.initial_cash" type="number" min="1000" step="1000" placeholder="初始资金" style="width: 150px" />
+        <span class="hint">元</span>
+        <button class="btn" :disabled="busy === 'create'" @click="createAccount">创建账户</button>
+      </div>
+      <div class="hint" style="margin-top: 6px">提示：模拟交易不含分红送股与配股；若需测试历史时点，可在交易日期填入有行情的过去交易日（不能早于该账户已有委托的日期）。</div>
+    </div>
+  </template>
+
+  <div v-else-if="loading" class="card empty">加载中…</div>`
+};
+
+/* ============================================================
+ * 系统 / 日志
+ * ============================================================ */
+const System = {
+  props: { meta: { type: Object, default: null } },
+  emits: ['meta-updated'],
+  setup(props, { emit }) {
+    const llm = ref({ configured: false, api_key_masked: '', base_url: '', model: '' });
+    const keyInput = ref('');
+    const baseUrl = ref('');
+    const model = ref('');
+    const logs = ref([]);
+    const loading = ref(false);
+    const error = ref('');
+    const message = ref('');
+    const busy = ref('');
+    const useLlmForJob = ref(true);
+
+    async function loadSettings() {
+      try {
+        llm.value = await api.getLlmSettings();
+        if (!baseUrl.value) baseUrl.value = llm.value.base_url || '';
+        if (!model.value) model.value = llm.value.model || '';
+        error.value = '';
+      } catch (e) { error.value = e.message; }
+    }
+    async function loadLogs() {
+      try { logs.value = (await api.logs(40)).items; } catch (e) { error.value = e.message; }
+    }
+    async function loadAll() {
+      loading.value = true;
+      await Promise.all([loadSettings(), loadLogs()]);
+      loading.value = false;
+    }
+    async function saveLlm() {
+      busy.value = 'save'; error.value = ''; message.value = '';
+      try {
+        const payload = { base_url: baseUrl.value.trim() || undefined, model: model.value.trim() || undefined };
+        if (keyInput.value.trim()) payload.api_key = keyInput.value.trim();
+        if (!payload.api_key && !llm.value.configured) { error.value = '请填写 API Key（DeepSeek 或任意 OpenAI 兼容服务）'; busy.value = ''; return; }
+        llm.value = await api.saveLlmSettings(payload);
+        keyInput.value = '';
+        message.value = 'LLM 配置已保存到本地 data/llm.json（不入 git）。之后可在个股详情页点击「重新分析（含 LLM）」。';
+        emit('meta-updated');
+      } catch (e) { error.value = e.message; } finally { busy.value = ''; }
+    }
+    async function clearLlm() {
+      if (!window.confirm('清除本地保存的 LLM API Key？')) return;
+      try {
+        llm.value = await api.saveLlmSettings({ clear: true });
+        message.value = '已清除本地保存的 LLM API Key。';
+        emit('meta-updated');
+      } catch (e) { error.value = e.message; }
+    }
+    async function runJob() {
+      busy.value = 'job'; error.value = ''; message.value = '';
+      try {
+        const r = await api.runJobs(useLlmForJob.value);
+        if (r.ok) {
+          message.value = '任务完成：' + r.counts.ok + '/' + r.counts.total + ' 只成功；LLM 已启用=' + r.llm_enabled + '，本次请求 use_llm=' + r.use_llm + '。';
+        } else { error.value = r.message || '任务未全部成功，详情见日志'; }
+        await loadLogs(); emit('meta-updated');
+      } catch (e) { error.value = e.message; } finally { busy.value = ''; }
+    }
+    function shortTime(s) { return s ? String(s).slice(5) : ''; }
+
+    onMounted(loadAll);
+    return { llm, keyInput, baseUrl, model, logs, loading, error, message, busy, useLlmForJob, saveLlm, clearLlm, runJob, loadLogs, shortTime };
+  },
+  template: `
+  <div class="page-head">
+    <div>
+      <h1>系统 / 日志</h1>
+      <p class="sub">配置 LLM（可选）、查看数据抓取日志、手动触发每日任务、查看运行提示。</p>
+    </div>
+  </div>
+
+  <div v-if="error" class="banner error">{{ error }}</div>
+  <div v-if="message" class="banner ok">{{ message }}</div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-title">LLM 综合分析配置
+        <span class="tag" :class="llm.configured ? 'blue' : 'neutral'">{{ llm.configured ? '已配置' : '未配置' }}</span>
+      </div>
+      <div class="hint" style="margin-bottom: 10px">支持任意 OpenAI 兼容接口，默认 DeepSeek。仅保存在本机 data/llm.json，不会提交到 git。未配置时工具仍可运行，但只给出规则结论。</div>
+      <div class="kv"><span class="k">当前 Key</span><span>{{ llm.configured ? llm.api_key_masked : '（未配置）' }}</span></div>
+      <div class="form-row" style="margin-top: 8px; margin-bottom: 8px">
+        <input v-model="baseUrl" type="text" placeholder="Base URL，如 https://api.deepseek.com/v1" style="flex:1;min-width:220px" />
+        <input v-model="model" type="text" placeholder="模型名，如 deepseek-chat" style="width:180px" />
+      </div>
+      <div class="form-row" style="margin-bottom: 10px">
+        <input v-model="keyInput" type="password" placeholder="API Key（留空表示保持不变）" style="flex:1;min-width:240px" autocomplete="off" />
+      </div>
+      <div class="form-row">
+        <button class="btn btn-primary" :disabled="busy === 'save'" @click="saveLlm">保存 LLM 配置</button>
+        <button class="btn btn-danger" :disabled="!llm.configured" @click="clearLlm">清除 Key</button>
+      </div>
+      <div class="hint" style="margin-top: 10px">LLM 只根据系统提供的行情/指标/规则结果做归纳与综合建议；规则结论与 LLM 冲突时最终建议会收敛为「观望」。也可用 .env 的 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL。</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">系统状态</div>
+      <div v-if="meta">
+        <div class="kv"><span class="k">应用版本</span><span>v{{ meta.version }} · 规则 {{ meta.rule_version }}</span></div>
+        <div class="kv"><span class="k">数据最新日</span><span>{{ meta.latest_trade_date || '暂无数据' }}</span></div>
+        <div class="kv"><span class="k">基准指数</span><span>{{ meta.benchmark.name }}（{{ meta.benchmark.code }}）</span></div>
+        <div class="kv"><span class="k">自选数量</span><span>{{ meta.watchlist_count }} 只</span></div>
+        <div class="kv"><span class="k">模拟账户</span><span>{{ meta.paper_account_count }} 个</span></div>
+        <div class="kv"><span class="k">LLM 模型</span><span>{{ meta.llm.configured ? meta.llm.model : '未配置' }}</span></div>
+      </div>
+      <div class="card-title" style="margin-top: 14px">手动每日任务</div>
+      <div class="form-row" style="margin-bottom: 8px">
+        <label class="hint"><input type="checkbox" v-model="useLlmForJob" style="vertical-align:-2px" /> 同步后调用 LLM 做综合分析（未配置 Key 时自动跳过）</label>
+      </div>
+      <button class="btn btn-primary" :disabled="busy === 'job'" @click="runJob"><span v-if="busy === 'job'" class="spinner"></span>{{ busy === 'job' ? '任务运行中…' : '立即运行每日任务（更新行情 + 生成决策卡）' }}</button>
+      <div class="hint" style="margin-top: 10px">每日任务会：同步自选股日线（akshare 主 / baostock 备）→ 同步估值与沪深300 → 重新计算规则 → 生成决策卡（如已配置 LLM 则包含 LLM 综合分析）。</div>
+    </div>
+  </div>
+
+  <div class="card mt14">
+    <div class="card-title">抓取 / 任务日志 <button class="btn btn-sm" @click="loadLogs">刷新</button></div>
+    <div class="table-wrap" v-if="logs.length">
+      <table>
+        <thead><tr><th>#</th><th>任务</th><th>代码</th><th>状态</th><th style="text-align:right">行数</th><th>消息</th><th>开始</th><th>结束</th></tr></thead>
+        <tbody>
+          <tr v-for="l in logs" :key="l.id">
+            <td class="muted mono">{{ l.id }}</td>
+            <td>{{ l.job }}</td>
+            <td class="mono">{{ l.code || '—' }}</td>
+            <td><span class="tag" :class="l.status === 'ok' ? 'blue' : 'sell'">{{ l.status }}</span></td>
+            <td class="mono" style="text-align:right">{{ l.rows }}</td>
+            <td class="muted" style="font-size:12px; max-width:420px; word-break:break-all">{{ l.message || '—' }}</td>
+            <td class="muted mono" style="font-size:12px">{{ shortTime(l.started_at) }}</td>
+            <td class="muted mono" style="font-size:12px">{{ shortTime(l.finished_at) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-else class="empty">暂无日志</div>
+  </div>
+
+  <div class="card mt14">
+    <div class="card-title">常用命令与说明</div>
+    <div class="kv"><span class="k">回填真实数据</span><span>python scripts/backfill.py --codes 600519,000001,300750 --years 2</span></div>
+    <div class="kv"><span class="k">演示数据</span><span>python scripts/seed_demo.py --force（虚构行情与虚构名称，仅用于离线预览界面/模拟交易）</span></div>
+    <div class="kv"><span class="k">每日任务</span><span>python scripts/daily_run.py（配置了 LLM 则含 LLM 分析；--no-llm 只用规则）</span></div>
+    <div class="kv"><span class="k">轻量回测</span><span>python scripts/backtest.py --years 1（检验规则方向的边际信息，不含 LLM/估值）</span></div>
+    <div class="kv"><span class="k">运行测试</span><span>.venv\Scripts\python.exe -m pytest</span></div>
+    <div class="kv"><span class="k">Web 启动</span><span>.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000</span></div>
+    <div class="kv"><span class="k">接口文档</span><span><a href="/docs" target="_blank">/docs</a></span></div>
+  </div>`
+};
+
+/* ============================================================
+ * App
+ * ============================================================ */
+const App = {
+  components: { Watchlist, StockDetail, Paper, System },
+  setup() {
+    const view = ref('watchlist');
+    const meta = ref(null);
+    const selected = ref('');
+    const metaError = ref('');
+    async function loadMeta() {
+      try { meta.value = await api.meta(); metaError.value = ''; } catch (e) { metaError.value = e.message; }
+    }
+    function go(v) { view.value = v; if (v !== 'detail') selected.value = ''; }
+    function openStock(code) { selected.value = code; view.value = 'detail'; window.scrollTo({ top: 0 }); }
+    onMounted(loadMeta);
+    return { view, meta, selected, metaError, loadMeta, go, openStock };
+  },
+  template: `
+  <header class="topbar">
+    <div class="brand"><span class="logo">A</span>自选股决策小工具</div>
+    <nav class="nav">
+      <button :class="{ active: view === 'watchlist' }" @click="go('watchlist')">自选总览</button>
+      <button :class="{ active: view === 'paper' }" @click="go('paper')">模拟交易</button>
+      <button :class="{ active: view === 'system' }" @click="go('system')">系统 / 日志</button>
+    </nav>
+    <div class="top-meta">
+      <span v-if="meta" class="tag muted">数据日期 {{ meta.latest_trade_date || '暂无' }}</span>
+      <span v-if="meta && meta.llm_configured" class="tag blue">LLM 已配置 · {{ meta.llm.model }}</span>
+      <span v-else-if="meta" class="tag neutral">LLM 未配置（仅规则结论）</span>
+      <span v-if="metaError" class="tag sell">后端未连接</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <Watchlist v-if="view === 'watchlist'" @open="openStock" @updated="loadMeta" />
+    <StockDetail v-else-if="view === 'detail' && selected" :code="selected" @back="go('watchlist')" @updated="loadMeta" />
+    <Paper v-else-if="view === 'paper'" />
+    <System v-else :meta="meta" @meta-updated="loadMeta" />
+
+    <div class="footer-note">
+      免责声明：本工具仅用于个人学习与研究，所有结论（包括规则打分与 LLM 分析）均为基于历史数据的概率性判断，不构成投资建议，不承诺任何收益。股市有风险，决策请独立判断。
+      <span v-if="meta"> · 版本 v{{ meta.version }} · 规则 {{ meta.rule_version }}</span>
+    </div>
+  </main>`
+};
+
+createApp(App).mount('#app');
