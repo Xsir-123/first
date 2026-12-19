@@ -146,12 +146,69 @@ tbody tr.clickable:hover { background: rgba(79, 140, 255, 0.06); }
 .footer-note { margin-top: 26px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); padding-top: 12px; line-height: 1.7; }
 .grid-2col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 
-/* 股票知识库 */
-.kn-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
-.kn-list { list-style: none; padding: 0; margin: 0; }
-.kn-list li { padding: 8px 0; border-bottom: 1px solid rgba(34, 50, 80, 0.5); font-size: 12.5px; line-height: 1.6; }
-.kn-list .meta { color: var(--muted); font-size: 11.5px; margin-right: 8px; white-space: nowrap; }
-.kn-list a { color: #b6d1ff; text-decoration: none; }
-.kn-list a:hover { text-decoration: underline; }
-.kn-text { white-space: pre-wrap; line-height: 1.7; font-size: 12.5px; color: #c9d6ea; }
-.card-title > .hint { font-weight: 400; margin-left: 8px; }
+/* ============ 详情页布局与股票知识库美化（v1.1.1） ============ */
+.detail-grid { grid-template-columns: minmax(0, 1.62fr) minmax(360px, 1fr); gap: 16px; }
+.detail-main, .detail-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.detail-main > .card + .card, .detail-side > .card + .card { margin-top: 0; }
+@media (max-width: 1020px) { .detail-grid { grid-template-columns: 1fr; } .detail-main { order: 2; } .detail-side { order: 1; } }
+.detail-head { margin-bottom: 14px; }
+.detail-sub { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-top: 4px; }
+.pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; line-height: 1.5; color: #cbd9f0; background: rgba(79, 140, 255, 0.10); border: 1px solid rgba(79, 140, 255, 0.25); white-space: nowrap; }
+.pill.muted { color: var(--muted); background: rgba(142, 162, 192, 0.08); border-color: rgba(142, 162, 192, 0.18); }
+.card { box-shadow: 0 12px 32px -24px rgba(0, 0, 0, 0.9); }
+.chart-card .chart { height: 500px; }
+.decision-card { border-color: rgba(79, 140, 255, 0.28); }
+.decision-card .card-title { border-bottom: 1px solid rgba(34, 50, 80, 0.55); padding-bottom: 10px; }
+.decision-card .score-circle { box-shadow: 0 0 0 6px rgba(79, 140, 255, 0.05); }
+
+/* 知识库卡片 */
+.kn-card { padding: 18px 18px 16px; position: relative; overflow: hidden; }
+.kn-card::before { content: ''; position: absolute; inset: 0 0 auto 0; height: 2px; background: linear-gradient(90deg, #3f7cff, #9b6bff 45%, transparent); opacity: .8; pointer-events: none; }
+.kn-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.kn-title { font-size: 15px; font-weight: 750; display: flex; align-items: center; gap: 8px; letter-spacing: .2px; }
+.kn-title::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #5b9bff; box-shadow: 0 0 0 4px rgba(79, 140, 255, .16); }
+.kn-badge { font-size: 10.5px; font-weight: 650; color: #a9c7ff; background: rgba(79, 140, 255, .12); border: 1px solid rgba(79, 140, 255, .28); padding: 1px 7px; border-radius: 999px; }
+.kn-sub { margin-top: 4px; font-size: 11.5px; color: var(--muted); }
+.kn-sync-btn { background: rgba(79, 140, 255, .12); border-color: rgba(79, 140, 255, .35); color: #cfe0ff; }
+.kn-sync-btn:hover { background: rgba(79, 140, 255, .22); }
+.kn-demo { margin-bottom: 10px; font-size: 12px; color: #ffe1a1; background: rgba(245, 196, 81, .08); border: 1px solid rgba(245, 196, 81, .25); padding: 7px 10px; border-radius: 9px; }
+.kn-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; background: rgba(8, 13, 24, .55); border: 1px solid rgba(34, 50, 80, .7); border-radius: 11px; margin: 0 0 14px; }
+.kn-tab { appearance: none; border: 1px solid transparent; background: transparent; color: var(--muted); font-weight: 600; font-size: 12.5px; padding: 7px 12px; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: all .15s ease; }
+.kn-tab:hover { color: var(--text); background: rgba(79, 140, 255, .08); }
+.kn-tab.active { color: #fff; background: linear-gradient(135deg, #3f7cff, #5e6bff); box-shadow: 0 4px 14px -6px rgba(63, 124, 255, .8); }
+.kn-count { font-size: 10.5px; font-weight: 650; line-height: 1; padding: 2px 5px; border-radius: 999px; background: rgba(142, 162, 192, .16); color: inherit; opacity: .85; }
+.kn-tab.active .kn-count { background: rgba(255, 255, 255, .22); }
+.kn-profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 4px; }
+.kn-field { background: rgba(10, 16, 28, .42); border: 1px solid rgba(34, 50, 80, .65); border-radius: 10px; padding: 9px 11px; min-width: 0; }
+.kn-label { font-size: 11px; color: var(--muted); margin-bottom: 3px; letter-spacing: .2px; }
+.kn-value { font-size: 12.5px; color: #e2ecfc; word-break: break-word; line-height: 1.55; }
+.kn-value a { color: #9dc0ff; }
+.kn-block { margin-top: 10px; }
+.kn-text { white-space: pre-wrap; line-height: 1.7; font-size: 12.5px; color: #c9d6ea; background: rgba(10, 16, 28, .32); border: 1px solid rgba(34, 50, 80, .55); border-radius: 10px; padding: 9px 11px; }
+.kn-scroll { max-height: 176px; overflow-y: auto; padding-right: 6px; }
+.kn-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.kn-kpi { background: linear-gradient(160deg, rgba(24, 38, 64, .9), rgba(12, 19, 34, .72)); border: 1px solid rgba(34, 50, 80, .8); border-radius: 11px; padding: 10px 12px; min-width: 0; }
+.kn-kpi-label { font-size: 11px; color: var(--muted); margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kn-kpi-val { font-size: 19px; font-weight: 750; line-height: 1.25; letter-spacing: .2px; font-variant-numeric: tabular-nums; }
+.kn-kpi-val small { font-size: 11px; font-weight: 500; color: var(--muted); margin-left: 3px; }
+.kn-kpi-sub { font-size: 11px; color: var(--muted); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kn-table-wrap { border: 1px solid rgba(34, 50, 80, .6); border-radius: 11px; overflow: auto; max-height: 360px; background: rgba(10, 16, 28, .25); }
+.kn-table { font-size: 12px; min-width: 560px; }
+.kn-table th { padding: 9px 10px; background: rgba(8, 13, 24, .55); position: sticky; top: 0; z-index: 1; font-size: 11px; }
+.kn-table td { padding: 8px 10px; font-size: 12px; white-space: nowrap; }
+.kn-table tbody tr:hover { background: rgba(79, 140, 255, .06); }
+.kn-cell-main { font-weight: 650; color: #e7eefb; line-height: 1.4; }
+.kn-cell-sub { font-size: 11px; line-height: 1.4; }
+.kn-list { list-style: none; margin: 0; padding: 0 4px 0 0; max-height: 430px; overflow-y: auto; }
+.kn-list li { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 10px; align-items: start; padding: 9px 8px; margin: 0 -8px; border-bottom: 1px solid rgba(34, 50, 80, .45); border-radius: 8px; font-size: 12.5px; line-height: 1.65; }
+.kn-list li:last-child { border-bottom: none; }
+.kn-list li:hover { background: rgba(79, 140, 255, .06); }
+.kn-list .meta { color: var(--muted); font-size: 11px; display: flex; flex-direction: column; gap: 2px; line-height: 1.5; white-space: normal; margin: 0; }
+.kn-list .meta small { color: #7f93b2; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kn-list a { color: #c4d9ff; text-decoration: none; }
+.kn-list a:hover { color: #fff; text-decoration: underline; }
+.kn-foot { margin-top: 10px; padding-top: 9px; border-top: 1px dashed rgba(34, 50, 80, .8); color: var(--muted); font-size: 11.5px; line-height: 1.65; }
+.kn-empty { text-align: center; padding: 28px 12px; color: var(--muted); font-size: 12.5px; background: rgba(10, 16, 28, .32); border: 1px dashed rgba(34, 50, 80, .7); border-radius: 11px; }
+.kn-list::-webkit-scrollbar, .kn-table-wrap::-webkit-scrollbar, .kn-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.kn-list::-webkit-scrollbar-thumb, .kn-table-wrap::-webkit-scrollbar-thumb, .kn-scroll::-webkit-scrollbar-thumb { background: rgba(79, 140, 255, .28); border-radius: 999px; }
+@media (max-width: 640px) { .kn-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .kn-profile-grid { grid-template-columns: 1fr; } .kn-list li { grid-template-columns: 72px minmax(0, 1fr); } }

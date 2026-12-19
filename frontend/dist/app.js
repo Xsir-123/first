@@ -1,5 +1,5 @@
 /* 自选股决策小工具 · 前端（Vue 3 全局构建，免打包） */
-const { createApp, ref, onMounted, onBeforeUnmount, nextTick } = Vue;
+const { createApp, ref, computed, onMounted, onBeforeUnmount, nextTick } = Vue;
 
 async function request(path, options = {}) {
   const opts = { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } };
@@ -223,6 +223,23 @@ const StockDetail = {
     const kLoading = ref(false);
     const kBusy = ref(false);
     const kError = ref('');
+    const finLatest = computed(() => (knowledge.value && knowledge.value.financials && knowledge.value.financials[0]) || {});
+
+    function tabCount(key) {
+      const k = knowledge.value;
+      if (!k) return null;
+      const c = k.counts || {};
+      if (key === 'profile') return c.has_profile ? 1 : 0;
+      if (key === 'financials') return c.financials || 0;
+      if (key === 'moneyflow') return c.money_flow_days || 0;
+      if (key === 'announcements') return c.announcements || 0;
+      if (key === 'news') return c.news || 0;
+      return null;
+    }
+    function websiteHref(w) {
+      const s = String(w || '').trim();
+      return /^https?:\/\//i.test(s) ? s : 'http://' + s;
+    }
 
     function resizeChart() { if (chart) chart.resize(); }
 
@@ -352,19 +369,19 @@ const StockDetail = {
 
     onMounted(() => { window.addEventListener('resize', resizeChart); load(); loadKnowledge(); });
     onBeforeUnmount(() => { window.removeEventListener('resize', resizeChart); if (chart) { chart.dispose(); chart = null; } });
-    return { data, loading, error, message, busy, chartEl, knowledge, kTab, kTabs, kLoading, kBusy, kError, load, loadKnowledge, syncKnowledge, analyze, actionClass, scoreClass, pctClass, fmt, fmtPct, fmtAmount, fmtYi, fmtMoney, llmSummary, emit };
+    return { data, loading, error, message, busy, chartEl, knowledge, kTab, kTabs, kLoading, kBusy, kError, finLatest, tabCount, websiteHref, load, loadKnowledge, syncKnowledge, analyze, actionClass, scoreClass, pctClass, fmt, fmtPct, fmtAmount, fmtYi, fmtMoney, llmSummary, emit };
   },
   template: `
-  <div class="page-head">
+  <div class="page-head detail-head">
     <div>
       <button class="btn btn-sm btn-ghost" @click="emit('back')">← 返回自选</button>
       <h1 style="margin-top: 8px">{{ data && data.basic ? data.basic.name : code }} <span class="muted" style="font-weight: 400; font-size: 14px">{{ code }}</span></h1>
-      <p v-if="data" class="sub">
-        <span>{{ data.basic.industry || '行业未知' }}</span> ·
-        <span>最新价 <b class="mono" :class="pctClass(data.quote.pct_chg)">{{ fmt(data.quote.close) }}</b></span> ·
-        <span class="mono" :class="pctClass(data.quote.pct_chg)">{{ fmtPct(data.quote.pct_chg) }}</span> ·
-        <span>数据日期 {{ data.quote.trade_date }}</span>
-        <span v-if="data.benchmark"> · 沪深300 <span class="mono" :class="pctClass(data.benchmark.pct_chg)">{{ fmt(data.benchmark.close) }} {{ fmtPct(data.benchmark.pct_chg) }}</span></span>
+      <p v-if="data" class="sub detail-sub">
+        <span class="pill">{{ data.basic.industry || '行业未知' }}</span>
+        <span>最新价 <b class="mono" :class="pctClass(data.quote.pct_chg)">{{ fmt(data.quote.close) }}</b></span>
+        <span class="mono" :class="pctClass(data.quote.pct_chg)">{{ fmtPct(data.quote.pct_chg) }}</span>
+        <span class="pill muted">数据日期 {{ data.quote.trade_date }}</span>
+        <span v-if="data.benchmark" class="pill muted">沪深300 <span class="mono" :class="pctClass(data.benchmark.pct_chg)">{{ fmt(data.benchmark.close) }} {{ fmtPct(data.benchmark.pct_chg) }}</span></span>
       </p>
     </div>
     <div class="form-row">
@@ -378,14 +395,131 @@ const StockDetail = {
   <div v-if="loading && !data" class="card empty">加载中…</div>
 
   <template v-else-if="data">
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-title">K 线走势 <span class="hint">前复权 · 最近 {{ data.history.length }} 个交易日 · 滚轮/拖动缩放</span></div>
-        <div ref="chartEl" class="chart"></div>
+    <div class="grid-2 detail-grid">
+      <div class="detail-main">
+        <div class="card chart-card">
+          <div class="card-title">K 线走势 <span class="hint">前复权 · 最近 {{ data.history.length }} 个交易日 · 滚轮/拖动缩放</span></div>
+          <div ref="chartEl" class="chart"></div>
+        </div>
+
+        <div class="card kn-card">
+          <div class="kn-head">
+            <div class="kn-head-main">
+              <div class="kn-title">股票知识库 <span class="kn-badge">本地 SQLite</span></div>
+              <div class="kn-sub">公司资料 · 财务 · 资金流 · 公告 · 新闻，自动作为规则与 LLM 分析的证据来源</div>
+            </div>
+            <button class="btn btn-sm kn-sync-btn" :disabled="kBusy || !!busy" @click="syncKnowledge"><span v-if="kBusy" class="spinner"></span>{{ kBusy ? '同步中…' : '↻ 更新知识库' }}</button>
+          </div>
+          <div v-if="kError" class="banner error">{{ kError }}</div>
+          <div v-if="knowledge && knowledge.is_demo" class="kn-demo">这是演示股票（虚构行情），不联网拉取真实公告/财务/新闻/资金流。</div>
+          <div class="kn-tabs">
+            <button v-for="t in kTabs" :key="t.key" class="kn-tab" :class="{ active: kTab === t.key }" @click="kTab = t.key">
+              {{ t.label }}<span v-if="tabCount(t.key) !== null" class="kn-count">{{ tabCount(t.key) }}</span>
+            </button>
+          </div>
+          <div v-if="kLoading && !knowledge" class="kn-empty">加载知识库…</div>
+          <template v-else-if="knowledge">
+            <div v-if="kTab === 'profile'">
+              <template v-if="knowledge.profile">
+                <div class="kn-profile-grid">
+                  <div class="kn-field"><div class="kn-label">公司全称</div><div class="kn-value">{{ knowledge.profile.full_name || knowledge.profile.name || '—' }}</div></div>
+                  <div class="kn-field"><div class="kn-label">所属行业</div><div class="kn-value">{{ knowledge.profile.industry || '—' }}</div></div>
+                  <div class="kn-field"><div class="kn-label">上市日期</div><div class="kn-value mono">{{ knowledge.profile.listing_date || '—' }}</div></div>
+                  <div class="kn-field"><div class="kn-label">官方网站</div><div class="kn-value"><a v-if="knowledge.profile.website" :href="websiteHref(knowledge.profile.website)" target="_blank" rel="noopener">{{ knowledge.profile.website }}</a><span v-else>—</span></div></div>
+                </div>
+                <div class="kn-block" v-if="knowledge.profile.main_business"><div class="kn-label">主营业务</div><div class="kn-text">{{ knowledge.profile.main_business }}</div></div>
+                <div class="kn-block" v-if="knowledge.profile.business_scope"><div class="kn-label">经营范围</div><div class="kn-text kn-scroll">{{ knowledge.profile.business_scope }}</div></div>
+                <div class="kn-block" v-if="knowledge.profile.intro"><div class="kn-label">机构简介</div><div class="kn-text kn-scroll">{{ knowledge.profile.intro }}</div></div>
+              </template>
+              <div v-else class="kn-empty">暂无公司资料。点右上角「更新知识库」从公开数据源拉取（约 10~30 秒）。</div>
+            </div>
+
+            <div v-else-if="kTab === 'financials'">
+              <template v-if="knowledge.financials && knowledge.financials.length">
+                <div class="kn-kpi-grid">
+                  <div class="kn-kpi"><div class="kn-kpi-label">营业总收入</div><div class="kn-kpi-val">{{ fmtYi(finLatest.revenue) }}<small>亿</small></div><div class="kn-kpi-sub"><span :class="pctClass(finLatest.revenue_yoy)">{{ fmtPct(finLatest.revenue_yoy) }}</span> 同比</div></div>
+                  <div class="kn-kpi"><div class="kn-kpi-label">归母净利润</div><div class="kn-kpi-val">{{ fmtYi(finLatest.net_profit) }}<small>亿</small></div><div class="kn-kpi-sub"><span :class="pctClass(finLatest.net_profit_yoy)">{{ fmtPct(finLatest.net_profit_yoy) }}</span> 同比</div></div>
+                  <div class="kn-kpi"><div class="kn-kpi-label">ROE</div><div class="kn-kpi-val">{{ fmt(finLatest.roe) }}<small>%</small></div><div class="kn-kpi-sub">毛利率 {{ fmt(finLatest.gross_margin) }}%</div></div>
+                  <div class="kn-kpi"><div class="kn-kpi-label">资产负债率</div><div class="kn-kpi-val">{{ fmt(finLatest.debt_ratio) }}<small>%</small></div><div class="kn-kpi-sub">报告期 {{ finLatest.report_date }}</div></div>
+                  <div class="kn-kpi"><div class="kn-kpi-label">经营现金流</div><div class="kn-kpi-val">{{ fmtYi(finLatest.ocf) }}<small>亿</small></div><div class="kn-kpi-sub">基本 EPS {{ fmt(finLatest.eps) }}</div></div>
+                  <div class="kn-kpi"><div class="kn-kpi-label">销售净利率</div><div class="kn-kpi-val">{{ fmt(finLatest.net_margin) }}<small>%</small></div><div class="kn-kpi-sub">{{ knowledge.financials.length }} 期财务摘要</div></div>
+                </div>
+                <div class="table-wrap kn-table-wrap">
+                  <table class="kn-table">
+                    <thead><tr><th>报告期</th><th>营业总收入(亿) / 同比</th><th>归母净利润(亿) / 同比</th><th>ROE</th><th>毛利率</th><th>资产负债率</th><th>经营现金流(亿)</th></tr></thead>
+                    <tbody>
+                      <tr v-for="f in knowledge.financials" :key="f.report_date">
+                        <td class="mono">{{ f.report_date }}</td>
+                        <td class="mono"><div class="kn-cell-main">{{ fmtYi(f.revenue) }}</div><div class="kn-cell-sub" :class="pctClass(f.revenue_yoy)">{{ fmtPct(f.revenue_yoy) }}</div></td>
+                        <td class="mono"><div class="kn-cell-main">{{ fmtYi(f.net_profit) }}</div><div class="kn-cell-sub" :class="pctClass(f.net_profit_yoy)">{{ fmtPct(f.net_profit_yoy) }}</div></td>
+                        <td class="mono">{{ fmt(f.roe) }}%</td>
+                        <td class="mono">{{ fmt(f.gross_margin) }}%</td>
+                        <td class="mono">{{ fmt(f.debt_ratio) }}%</td>
+                        <td class="mono">{{ fmtYi(f.ocf) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="kn-foot">数据来源：财务摘要（新浪/akshare）；报告期口径（一季报/中报/三季报为年初至报告期末累计），未含公告日期；最新期 {{ finLatest.report_date }}。</div>
+              </template>
+              <div v-else class="kn-empty">暂无财务数据，点「更新知识库」拉取。</div>
+            </div>
+
+            <div v-else-if="kTab === 'moneyflow'">
+              <template v-if="knowledge.money_flow && knowledge.money_flow.recent && knowledge.money_flow.recent.length">
+                <div class="kn-kpi-grid kn-kpi-3">
+                  <div class="kn-kpi"><div class="kn-kpi-label">近 5 日主力净流入</div><div class="kn-kpi-val" :class="pctClass(knowledge.money_flow.summary.main_net_5d)">{{ fmtMoney(knowledge.money_flow.summary.main_net_5d) }}</div><div class="kn-kpi-sub">超大单 + 大单口径</div></div>
+                  <div class="kn-kpi"><div class="kn-kpi-label">近 20 日主力净流入</div><div class="kn-kpi-val" :class="pctClass(knowledge.money_flow.summary.main_net_20d)">{{ fmtMoney(knowledge.money_flow.summary.main_net_20d) }}</div><div class="kn-kpi-sub">主力 = 超大单 + 大单</div></div>
+                  <div class="kn-kpi"><div class="kn-kpi-label">最新交易日主力净占比</div><div class="kn-kpi-val">{{ fmt(knowledge.money_flow.summary.main_net_pct_latest) }}<small>%</small></div><div class="kn-kpi-sub">{{ knowledge.money_flow.summary.latest_date }} · 净额 {{ fmtMoney(knowledge.money_flow.summary.main_net_latest) }}</div></div>
+                </div>
+                <div class="table-wrap kn-table-wrap">
+                  <table class="kn-table">
+                    <thead><tr><th>交易日</th><th>收盘</th><th>涨跌%</th><th>主力净额</th><th>主力净占比</th><th>超大单</th><th>大单</th></tr></thead>
+                    <tbody>
+                      <tr v-for="m in knowledge.money_flow.recent.slice(0, 15)" :key="m.trade_date">
+                        <td class="mono">{{ m.trade_date }}</td>
+                        <td class="mono">{{ fmt(m.close) }}</td>
+                        <td class="mono" :class="pctClass(m.pct_chg)">{{ fmtPct(m.pct_chg) }}</td>
+                        <td class="mono" :class="pctClass(m.main_net)">{{ fmtMoney(m.main_net) }}</td>
+                        <td class="mono">{{ fmt(m.main_net_pct) }}%</td>
+                        <td class="mono">{{ fmtMoney(m.super_large_net) }}</td>
+                        <td class="mono">{{ fmtMoney(m.large_net) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="kn-foot">数据来源：东方财富资金流（近 120 个交易日，展示最近 15 天）；东财不可用时自动回退新浪口径（仅主力净额/占比，超大单/大单显示 —）。</div>
+              </template>
+              <div v-else class="kn-empty">暂无资金流数据。点「更新知识库」拉取；若数据源限流，稍后再同步即可。</div>
+            </div>
+
+            <div v-else-if="kTab === 'announcements'">
+              <ul v-if="knowledge.announcements && knowledge.announcements.length" class="kn-list">
+                <li v-for="a in knowledge.announcements.slice(0, 20)" :key="a.id">
+                  <span class="meta mono">{{ (a.publish_time || '').slice(0, 10) }}</span>
+                  <a v-if="a.url" :href="a.url" target="_blank" rel="noopener">{{ a.title }}</a><span v-else>{{ a.title }}</span>
+                </li>
+              </ul>
+              <div v-else class="kn-empty">暂无公告。点「更新知识库」从巨潮资讯拉取最近一年公告。</div>
+            </div>
+
+            <div v-else-if="kTab === 'news'">
+              <ul v-if="knowledge.news && knowledge.news.length" class="kn-list">
+                <li v-for="n in knowledge.news.slice(0, 20)" :key="n.id">
+                  <span class="meta"><span class="mono">{{ (n.published_at || '').slice(0, 10) }}</span><small>{{ n.source || '—' }}</small></span>
+                  <a v-if="n.url" :href="n.url" target="_blank" rel="noopener">{{ n.title }}</a><span v-else>{{ n.title }}</span>
+                </li>
+              </ul>
+              <div v-else class="kn-empty">暂无新闻。点「更新知识库」从东方财富拉取最近个股新闻。</div>
+            </div>
+
+            <div class="kn-foot">知识库为盘后辅助资料：公告/新闻按发布时间过滤，财务按报告期；LLM 分析会自动读取这份本地知识包。仅供参考，不构成投资建议。</div>
+          </template>
+        </div>
       </div>
 
-      <div>
-        <div class="card" v-if="data.card">
+      <div class="detail-side">
+        <div class="card decision-card" v-if="data.card">
           <div class="card-title">决策卡 <span class="hint">{{ data.card.data_as_of }} · 规则 {{ data.card.rule_version }}</span></div>
           <div class="score-row">
             <div class="score-circle" :class="scoreClass(data.card.direction)">{{ data.card.total_score === null ? '—' : Number(data.card.total_score).toFixed(0) }}</div>
@@ -472,114 +606,6 @@ const StockDetail = {
           <div v-if="data.quote" class="kv"><span class="k">当日行情</span><span>开 {{ fmt(data.quote.open) }} 高 {{ fmt(data.quote.high) }} 低 {{ fmt(data.quote.low) }} 收 {{ fmt(data.quote.close) }} · 换手 {{ fmt(data.quote.turnover_rate) }}% · 成交额 {{ fmtAmount(data.quote.amount) }}</span></div>
         </div>
       </div>
-    </div>
-
-    <div class="card" style="margin-top: 14px">
-      <div class="card-title">股票知识库
-        <span class="hint">本地 SQLite：公司资料 / 财务 / 公告 / 新闻 / 资金流 · 自动作为规则与 LLM 分析的参考资料</span>
-        <span style="margin-left: auto">
-          <button class="btn btn-sm" :disabled="kBusy || !!busy" @click="syncKnowledge"><span v-if="kBusy" class="spinner"></span>{{ kBusy ? '同步中…' : '更新知识库' }}</button>
-        </span>
-      </div>
-      <div v-if="kError" class="banner error">{{ kError }}</div>
-      <div v-if="knowledge && knowledge.is_demo" class="hint" style="margin-bottom: 6px">这是演示股票（虚构行情），不联网拉取真实公告/财务/新闻/资金流。</div>
-      <div class="kn-tabs">
-        <button v-for="t in kTabs" :key="t.key" class="btn btn-sm" :class="{ 'btn-primary': kTab === t.key }" @click="kTab = t.key">{{ t.label }}</button>
-      </div>
-      <div v-if="kLoading && !knowledge" class="hint">加载知识库…</div>
-      <template v-else-if="knowledge">
-        <div v-if="kTab === 'profile'">
-          <template v-if="knowledge.profile">
-            <div class="kv"><span class="k">公司全称</span><span>{{ knowledge.profile.full_name || knowledge.profile.name || '—' }}</span></div>
-            <div class="kv"><span class="k">所属行业</span><span>{{ knowledge.profile.industry || '—' }}</span></div>
-            <div class="kv"><span class="k">上市日期</span><span>{{ knowledge.profile.listing_date || '—' }}</span></div>
-            <div class="kv"><span class="k">官方网站</span><span>{{ knowledge.profile.website || '—' }}</span></div>
-            <div class="kv"><span class="k">主营业务</span><span>{{ knowledge.profile.main_business || '—' }}</span></div>
-            <div class="kv"><span class="k">经营范围</span><span>{{ knowledge.profile.business_scope || '—' }}</span></div>
-            <div v-if="knowledge.profile.intro" style="margin-top: 8px">
-              <div class="hint" style="margin-bottom: 4px">机构简介</div>
-              <div class="kn-text">{{ knowledge.profile.intro }}</div>
-            </div>
-          </template>
-          <div v-else class="empty">暂无公司资料。点右上角「更新知识库」从公开数据源拉取（约 10~30 秒）。</div>
-        </div>
-
-        <div v-else-if="kTab === 'financials'">
-          <div v-if="knowledge.financials && knowledge.financials.length" class="table-wrap">
-            <table>
-              <thead><tr><th>报告期</th><th>营业总收入(亿)</th><th>营收同比</th><th>归母净利润(亿)</th><th>净利同比</th><th>ROE</th><th>毛利率</th><th>资产负债率</th><th>经营现金流(亿)</th><th>基本EPS</th></tr></thead>
-              <tbody>
-                <tr v-for="f in knowledge.financials" :key="f.report_date">
-                  <td class="mono">{{ f.report_date }}</td>
-                  <td class="mono">{{ fmtYi(f.revenue) }}</td>
-                  <td class="mono" :class="pctClass(f.revenue_yoy)">{{ fmtPct(f.revenue_yoy) }}</td>
-                  <td class="mono">{{ fmtYi(f.net_profit) }}</td>
-                  <td class="mono" :class="pctClass(f.net_profit_yoy)">{{ fmtPct(f.net_profit_yoy) }}</td>
-                  <td class="mono">{{ fmt(f.roe) }}%</td>
-                  <td class="mono">{{ fmt(f.gross_margin) }}%</td>
-                  <td class="mono">{{ fmt(f.debt_ratio) }}%</td>
-                  <td class="mono">{{ fmtYi(f.ocf) }}</td>
-                  <td class="mono">{{ fmt(f.eps) }}</td>
-                </tr>
-              </tbody>
-            </table>
-            <div class="hint" style="margin-top: 6px">数据来源：财务摘要（新浪/akshare）；按报告期口径（一季报/中报/三季报为年初至报告期末累计），未含公告日期，仅供分析参考。</div>
-          </div>
-          <div v-else class="empty">暂无财务数据，点「更新知识库」拉取。</div>
-        </div>
-
-        <div v-else-if="kTab === 'moneyflow'">
-          <template v-if="knowledge.money_flow && knowledge.money_flow.recent && knowledge.money_flow.recent.length">
-            <div class="form-row" style="margin-bottom: 8px">
-              <span class="tag" :class="(knowledge.money_flow.summary.main_net_5d || 0) >= 0 ? 'buy' : 'sell'">近5日主力净流入 {{ fmtMoney(knowledge.money_flow.summary.main_net_5d) }}</span>
-              <span class="tag" :class="(knowledge.money_flow.summary.main_net_20d || 0) >= 0 ? 'buy' : 'sell'">近20日主力净流入 {{ fmtMoney(knowledge.money_flow.summary.main_net_20d) }}</span>
-              <span class="tag muted">最新 {{ knowledge.money_flow.summary.latest_date }} · 主力净占比 {{ fmt(knowledge.money_flow.summary.main_net_pct_latest) }}%</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>交易日</th><th>收盘</th><th>涨跌%</th><th>主力净额</th><th>主力净占比</th><th>超大单</th><th>大单</th><th>中单</th><th>小单</th></tr></thead>
-                <tbody>
-                  <tr v-for="m in knowledge.money_flow.recent.slice(0, 15)" :key="m.trade_date">
-                    <td class="mono">{{ m.trade_date }}</td>
-                    <td class="mono">{{ fmt(m.close) }}</td>
-                    <td class="mono" :class="pctClass(m.pct_chg)">{{ fmtPct(m.pct_chg) }}</td>
-                    <td class="mono" :class="pctClass(m.main_net)">{{ fmtMoney(m.main_net) }}</td>
-                    <td class="mono">{{ fmt(m.main_net_pct) }}%</td>
-                    <td class="mono">{{ fmtMoney(m.super_large_net) }}</td>
-                    <td class="mono">{{ fmtMoney(m.large_net) }}</td>
-                    <td class="mono">{{ fmtMoney(m.medium_net) }}</td>
-                    <td class="mono">{{ fmtMoney(m.small_net) }}</td>
-                  </tr>
-                </tbody>
-              </table>
-              <div class="hint" style="margin-top: 6px">数据来源：东方财富资金流（近120个交易日，展示最近15天）；主力=超大单+大单；单位自动换算为万/亿。</div>
-            </div>
-          </template>
-          <div v-else class="empty">暂无资金流数据。点「更新知识库」拉取；若数据源限流，稍后再同步即可。</div>
-        </div>
-
-        <div v-else-if="kTab === 'announcements'">
-          <ul v-if="knowledge.announcements && knowledge.announcements.length" class="kn-list">
-            <li v-for="a in knowledge.announcements.slice(0, 20)" :key="a.id">
-              <span class="meta">{{ (a.publish_time || '').slice(0, 10) }}</span>
-              <a v-if="a.url" :href="a.url" target="_blank" rel="noopener">{{ a.title }}</a><span v-else>{{ a.title }}</span>
-            </li>
-          </ul>
-          <div v-else class="empty">暂无公告。点「更新知识库」从巨潮资讯拉取最近一年公告。</div>
-        </div>
-
-        <div v-else-if="kTab === 'news'">
-          <ul v-if="knowledge.news && knowledge.news.length" class="kn-list">
-            <li v-for="n in knowledge.news.slice(0, 20)" :key="n.id">
-              <span class="meta">{{ (n.published_at || '').slice(0, 16) }} · {{ n.source || '—' }}</span>
-              <a v-if="n.url" :href="n.url" target="_blank" rel="noopener">{{ n.title }}</a><span v-else>{{ n.title }}</span>
-            </li>
-          </ul>
-          <div v-else class="empty">暂无新闻。点「更新知识库」从东方财富拉取最近个股新闻。</div>
-        </div>
-
-        <div class="hint" style="margin-top: 8px">知识库为盘后辅助资料：公告/新闻按发布时间过滤，财务按报告期；LLM 分析会自动读取这份本地知识包。仅供参考，不构成投资建议。</div>
-      </template>
     </div>
   </template>`
 };
